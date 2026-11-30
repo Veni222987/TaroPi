@@ -1,6 +1,6 @@
 {
   "name": "taropi",
-  "version": "0.1.45",
+  "version": "0.1.46",
   "private": true,
   "description": "个人 pi coding agent 插件集合(Monorepo)",
   "keywords": [
@@ -9,7 +9,8 @@
   "workspaces": [
     "taropi-core",
     "taropi-hud",
-    "taropi-life"
+    "taropi-life",
+    "taropi-sync"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -19,7 +20,8 @@
   },
   "pi": {
     "extensions": [
-      "./taropi-core/index.ts"
+      "./taropi-core/index.ts",
+      "./taropi-sync/index.ts"
     ],
     "skills": [
       "./taropi-plain/skills",

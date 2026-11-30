@@ -1,0 +1,100 @@
+import type { AutocompleteItem } from "@earendil-works/pi-tui";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { getSyncDirectory, loadSyncConfig, saveSyncConfig, type SyncConfig } from "./config.ts";
+import { loadSyncState } from "./state.ts";
+import { join } from "node:path";
+
+const USAGE = "用法：/sync-setting repo <仓库地址> | auto on|off";
+
+// registerSyncSetting 注册 /sync-setting：设置远程仓库与自动同步开关，无参数时弹出选择器。
+export function registerSyncSetting(pi: ExtensionAPI): void {
+  pi.registerCommand("sync-setting", {
+    description: "设置配置同步的远程仓库和自动同步开关：/sync-setting [repo <url> | auto on|off]",
+    getArgumentCompletions: (prefix) => completeArguments(prefix),
+    handler: async (args, ctx) => {
+      await handleSyncSetting(args, ctx);
+    },
+  });
+}
+
+async function handleSyncSetting(args: string, ctx: ExtensionCommandContext): Promise<void> {
+  const loaded = loadSyncConfig();
+  if (loaded.error) ctx.ui.notify(`同步配置有问题，已回退部分字段：${loaded.error}`, "warning");
+  const [command, ...rest] = args.trim().split(/\s+/).filter(Boolean);
+  if (!command) {
+    await showMenu(ctx, loaded.config);
+    return;
+  }
+  if (command === "repo") {
+    setRepo(ctx, loaded.config, rest.join(" "));
+    return;
+  }
+  if (command === "auto") {
+    setAuto(ctx, loaded.config, rest.join(" "));
+    return;
+  }
+  ctx.ui.notify(USAGE, "warning");
+}
+
+async function showMenu(ctx: ExtensionCommandContext, config: SyncConfig): Promise<void> {
+  if (!ctx.hasUI) {
+    ctx.ui.notify(statusText(config), "info");
+    return;
+  }
+  const choice = await ctx.ui.select("配置同步", [
+    `设置远程仓库（当前：${config.repo ?? "未设置"}）`,
+    `自动同步：${config.autoSync ? "开 → 关" : "关 → 开"}`,
+    "查看状态",
+  ]);
+  if (choice?.startsWith("设置远程仓库")) {
+    const repo = await ctx.ui.input("远程 Git 仓库", config.repo ?? "git@github.com:user/pi-sync.git");
+    if (repo !== undefined) setRepo(ctx, config, repo);
+  } else if (choice?.startsWith("自动同步")) {
+    setAuto(ctx, config, config.autoSync ? "off" : "on");
+  } else if (choice === "查看状态") {
+    ctx.ui.notify(statusText(config), "info");
+  }
+}
+
+function setRepo(ctx: ExtensionCommandContext, config: SyncConfig, repo: string): void {
+  const value = repo.trim();
+  if (!value || /\s/.test(value)) {
+    ctx.ui.notify("仓库地址不能为空，也不能包含空白", "warning");
+    return;
+  }
+  saveSyncConfig({ ...config, repo: value });
+  const auto = config.autoSync ? "" : "；当前自动同步已关闭，开启后才会同步";
+  ctx.ui.notify(`已设置远程仓库，下次启动时同步${auto}`, "info");
+}
+
+function setAuto(ctx: ExtensionCommandContext, config: SyncConfig, value: string): void {
+  if (value !== "on" && value !== "off") {
+    ctx.ui.notify("用法：/sync-setting auto on|off", "warning");
+    return;
+  }
+  const autoSync = value === "on";
+  saveSyncConfig({ ...config, autoSync });
+  ctx.ui.notify(autoSync ? "已开启自动同步，下次启动时生效" : "已关闭自动同步", "info");
+}
+
+function statusText(config: SyncConfig): string {
+  const state = config.repo ? loadSyncState(config.repo) : undefined;
+  const baseline = state && Object.keys(state.bases).length > 0 ? `已记录 ${Object.keys(state.bases).length} 条` : "尚无";
+  return [
+    `仓库：${config.repo ?? "未设置"}`,
+    `自动同步：${config.autoSync ? "开" : "关"}`,
+    `规则：${config.rules.length} 条`,
+    `配置文件：${join(getSyncDirectory(), "config.json")}`,
+    `上次同步基线：${baseline}`,
+  ].join("\n");
+}
+
+function completeArguments(prefix: string): AutocompleteItem[] | null {
+  const items = [
+    { value: "repo ", label: "repo", description: "设置远程 Git 仓库地址" },
+    { value: "auto on", label: "auto on", description: "开启启动时自动同步" },
+    { value: "auto off", label: "auto off", description: "关闭自动同步" },
+  ];
+  const matched = items.filter((item) => item.value.startsWith(prefix) || item.label.startsWith(prefix));
+  return matched.length > 0 ? matched : null;
+}

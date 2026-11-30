@@ -1,0 +1,17 @@
+{
+  "name": "taropi-sync",
+  "version": "0.1.1",
+  "type": "module",
+  "description": "把 Pi 用户配置同步到独立 Git 仓库，让多端快捷键和偏好保持一致。",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}

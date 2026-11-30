@@ -32,3 +32,4 @@ pi 会自动 clone 仓库并运行 `npm install`，所有依赖就位。
 | [`taropi-hud`](./taropi-hud/README.md) | 可扩展 HUD 宿主：基础状态面板、`/hud-fresh` 和外部子版块开发接口 |
 | [`taropi-plain`](./taropi-plain/skills) | 纯文本资源目录：agents 与 skills |
 | [`taropi-life`](./taropi-life/README.md) | 生活向 skill，例如原神每日签到 |
+| [`taropi-sync`](./taropi-sync/README.md) | 配置同步：把快捷键和部分 settings 偏好同步到独立 Git 仓库 |

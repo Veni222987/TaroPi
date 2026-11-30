@@ -32,3 +32,4 @@ Run `/reload` or restart pi after installation.
 | [`taropi-hud`](./taropi-hud/README.md) | Extensible HUD host: status panel, `/hud-fresh`, and the external panel API |
 | [`taropi-plain`](./taropi-plain/skills) | Plain-text resources: agents and skills |
 | [`taropi-life`](./taropi-life/README.md) | Everyday skills, such as the Genshin daily check-in |
+| [`taropi-sync`](./taropi-sync/README.md) | Config sync: keep keybindings and selected settings preferences in a separate Git repository |

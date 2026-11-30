@@ -11,16 +11,18 @@ export default defineConfig({
 		],
 	},
 	test: {
-		include: ["taropi-core/**/*.test.ts", "taropi-hud/**/*.test.ts"],
+		include: ["taropi-core/**/*.test.ts", "taropi-hud/**/*.test.ts", "taropi-sync/**/*.test.ts"],
 		coverage: {
 			provider: "v8",
 			reporter: ["text", "html", "lcov"],
 			reportsDirectory: "coverage",
-			include: ["taropi-core/**/*.ts", "taropi-hud/**/*.ts"],
+			include: ["taropi-core/**/*.ts", "taropi-hud/**/*.ts", "taropi-sync/**/*.ts"],
 			exclude: [
 			"taropi-core/**/*.test.ts",
 			"taropi-core/index.ts",
 			"taropi-core/sub-agents/**",
+			"taropi-sync/**/*.test.ts",
+			"taropi-sync/index.ts",
 		],
 		},
 	},

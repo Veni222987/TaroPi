@@ -23,6 +23,6 @@
       "taropi-hud/protocol": ["./taropi-hud/protocol.ts"]
     }
   },
-  "include": ["taropi-core/**/*.ts", "taropi-hud/**/*.ts"],
+  "include": ["taropi-core/**/*.ts", "taropi-hud/**/*.ts", "taropi-sync/**/*.ts"],
   "exclude": ["node_modules", "dist", ".trash"]
 }
