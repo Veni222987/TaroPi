@@ -73,7 +73,7 @@ export async function runSync(config: SyncConfig, deps: SyncDependencies): Promi
   return report;
 }
 
-// runAutoSync 启动时自动同步入口：读配置、获取多进程锁、执行同步并通知结果。
+// runAutoSync 会话开始时自动同步入口：读配置、获取多进程锁、执行同步并通知结果。
 export async function runAutoSync(ctx: ExtensionContext, deps?: Partial<SyncDependencies>): Promise<void> {
   const syncDir = deps?.syncDir ?? getSyncDirectory();
   const loaded = loadSyncConfig(join(syncDir, "config.json"));

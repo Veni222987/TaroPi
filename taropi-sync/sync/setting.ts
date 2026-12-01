@@ -64,7 +64,7 @@ function setRepo(ctx: ExtensionCommandContext, config: SyncConfig, repo: string)
   }
   saveSyncConfig({ ...config, repo: value });
   const auto = config.autoSync ? "" : "；当前自动同步已关闭，开启后才会同步";
-  ctx.ui.notify(`已设置远程仓库，下次启动时同步${auto}`, "info");
+  ctx.ui.notify(`已设置远程仓库，下次会话开始时同步${auto}`, "info");
 }
 
 function setAuto(ctx: ExtensionCommandContext, config: SyncConfig, value: string): void {
@@ -74,7 +74,7 @@ function setAuto(ctx: ExtensionCommandContext, config: SyncConfig, value: string
   }
   const autoSync = value === "on";
   saveSyncConfig({ ...config, autoSync });
-  ctx.ui.notify(autoSync ? "已开启自动同步，下次启动时生效" : "已关闭自动同步", "info");
+  ctx.ui.notify(autoSync ? "已开启自动同步，下次会话开始时生效" : "已关闭自动同步", "info");
 }
 
 function statusText(config: SyncConfig): string {
@@ -92,7 +92,7 @@ function statusText(config: SyncConfig): string {
 function completeArguments(prefix: string): AutocompleteItem[] | null {
   const items = [
     { value: "repo ", label: "repo", description: "设置远程 Git 仓库地址" },
-    { value: "auto on", label: "auto on", description: "开启启动时自动同步" },
+    { value: "auto on", label: "auto on", description: "开启会话开始时自动同步" },
     { value: "auto off", label: "auto off", description: "关闭自动同步" },
   ];
   const matched = items.filter((item) => item.value.startsWith(prefix) || item.label.startsWith(prefix));

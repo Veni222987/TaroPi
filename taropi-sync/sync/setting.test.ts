@@ -37,7 +37,7 @@ describe("/sync-setting", () => {
     const repo = setup();
     await repo.command.handler("repo git@github.com:user/pi-sync.git", {} as ExtensionCommandContext);
     expect(loadSyncConfig().config.repo).toBe("git@github.com:user/pi-sync.git");
-    expect(repo.notify).toHaveBeenCalledWith(expect.stringContaining("下次启动时同步"), "info");
+    expect(repo.notify).toHaveBeenCalledWith(expect.stringContaining("下次会话开始时同步"), "info");
 
     const invalid = setup();
     await invalid.command.handler("repo bad url", {} as ExtensionCommandContext);
