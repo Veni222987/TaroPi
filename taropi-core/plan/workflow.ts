@@ -5,7 +5,7 @@ import { createPlanFile, findActivePlan, hasPlanSteps, publishPlanFile, renamePl
 import { phaseMessage } from "./prompts.ts";
 import { switchPlanModel } from "./runtime.ts";
 import { generatePlanTitle } from "./title.ts";
-import { showPlanDecision } from "./tui.ts";
+import { showPlanDecision, type PlanDecisionOptions } from "./tui.ts";
 import type { PlanConfig, PlanRequest, PlanResult, PlanStatus, WorkflowState } from "./types.ts";
 
 export const PLAN_PHASE_MESSAGE = "taropi-plan-phase";
@@ -167,17 +167,17 @@ export class PlanWorkflow {
 	private async submit(text: string, ctx: ExtensionContext, signal?: AbortSignal): Promise<PlanResult> {
 		if (this.state.phase !== "planning") throw new Error("只有计划阶段可以 submit");
 		if (!hasPlanSteps(text)) throw new Error("submit 需要包含编号步骤的完整计划");
-		this.state.planText = text.trim();
-		const saved = this.save(ctx);
-		if (saved && this.state.planFile) {
-			const renamed = renamePlanFile(ctx.cwd, this.state.planFile, this.state.planText);
-			if (renamed === "exists" || renamed === "failed") ctx.ui.notify(renamed === "exists"
-				? "计划标题对应的同分钟文件已存在，保留原文件名，不覆盖目标"
-				: "计划文件改名失败，保留原路径；请检查权限、文件系统能力及是否存在残留副本", "warning");
-		}
-		const fileMessage = `计划文件：${this.state.planFile?.path ?? "未保存"}`;
+		this.persistPlanText(ctx, text);
 		const generation = this.generation;
-		const decision = await showPlanDecision(ctx, this.state.planFile, signal);
+		const decisionOptions: PlanDecisionOptions = {
+			file: this.state.planFile,
+			planText: this.state.planText,
+			signal,
+			getPlanText: () => this.state.planText,
+			onPlanEdited: (edited) => this.applyEditedPlan(ctx, edited, generation),
+		};
+		const decision = await showPlanDecision(ctx, decisionOptions);
+		const fileMessage = `计划文件：${this.state.planFile?.path ?? "未保存"}`;
 		if (generation !== this.generation) return { text: "确认已失效，原检查点保持不变；不处理旧会话决策。", terminate: true };
 		if (!signal?.aborted && decision === "execute") {
 			this.state.phase = "implementing";
@@ -212,6 +212,30 @@ export class PlanWorkflow {
 	// sendPhase 把阶段规则写成模型可见消息，界面由渲染器只显示原始输入或一行状态。
 	private sendPhase(content: string, details: CommandPromptDetails, options: { deliverAs?: "steer" | "followUp"; triggerTurn: boolean }): void {
 		sendCommandPrompt(this.pi, PLAN_PHASE_MESSAGE, content, details, options);
+	}
+
+	// persistPlanText 原子保存计划正文，保存成功后再按标题同步文件名。
+	private persistPlanText(ctx: ExtensionContext, text: string): boolean {
+		this.state.planText = text.trim();
+		const saved = this.save(ctx);
+		if (!saved || !this.state.planFile) return saved;
+		const renamed = renamePlanFile(ctx.cwd, this.state.planFile, this.state.planText);
+		if (renamed === "exists" || renamed === "failed") ctx.ui.notify(renamed === "exists"
+			? "计划标题对应的同分钟文件已存在，保留原文件名，不覆盖目标"
+			: "计划文件改名失败，保留原路径；请检查权限、文件系统能力及是否存在残留副本", "warning");
+		return saved;
+	}
+
+	// applyEditedPlan 只接受仍属于当前会话、且含编号步骤的外部编辑结果，不增加调整轮数。
+	private applyEditedPlan(ctx: ExtensionContext, text: string, generation: number): void {
+		if (generation !== this.generation || this.state.phase !== "planning") return;
+		const edited = text.trim();
+		if (!edited || !hasPlanSteps(edited)) {
+			ctx.ui.notify("编辑后的计划缺少编号步骤，已保留原计划", "warning");
+			return;
+		}
+		this.persistPlanText(ctx, edited);
+		ctx.ui.notify("计划内容已更新", "info");
 	}
 
 	private save(ctx: ExtensionContext, status: PlanStatus = this.state.phase === "implementing" ? "implementing" : "planning", result?: string): boolean {

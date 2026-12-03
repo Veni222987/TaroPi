@@ -1,7 +1,7 @@
 import { CombinedAutocompleteProvider, getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import { CustomEditor, getSelectListTheme, initTheme, InteractiveMode, type KeybindingsManager as AppKeybindingsManager, type ExtensionContext, type ExtensionSelectorComponent } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { showPlanDecision } from "./tui.ts";
+import { showPlanDecision, type PlanDecisionOptions } from "./tui.ts";
 import type { PlanFile } from "./types.ts";
 
 const editorKeys = {
@@ -60,28 +60,36 @@ function nativeFixture() {
 
 function apiFixture(mode: "tui" | "rpc") {
 	const select = vi.fn<ExtensionContext["ui"]["select"]>().mockResolvedValue("开始实施");
-	const input = vi.fn(), custom = vi.fn(), setEditorText = vi.fn(), setEditorComponent = vi.fn(), pasteToEditor = vi.fn();
-	const ctx = { hasUI: true, mode, ui: { select, input, custom, setEditorText, setEditorComponent, pasteToEditor } } as unknown as ExtensionContext;
-	return { ctx, select, input, custom, setEditorText, setEditorComponent, pasteToEditor };
+	const notify = vi.fn(), input = vi.fn(), custom = vi.fn(), setEditorText = vi.fn(), setEditorComponent = vi.fn(), pasteToEditor = vi.fn();
+	const ctx = { hasUI: true, mode, ui: { select, notify, input, custom, setEditorText, setEditorComponent, pasteToEditor } } as unknown as ExtensionContext;
+	return { ctx, select, notify, input, custom, setEditorText, setEditorComponent, pasteToEditor };
+}
+
+function decision(file?: PlanFile, extra: Omit<PlanDecisionOptions, "file"> = {}): PlanDecisionOptions {
+	return { file, ...extra };
 }
 
 describe("计划原生确认 UI", () => {
-	it.each(["tui", "rpc"] as const)("%s 统一三选项，补充只返回决策，不创建输入框或覆盖草稿", async (mode) => {
+	it.each([
+		["tui", ["使用编辑器打开", "开始实施", "补充内容", "暂不决定"]],
+		["rpc", ["开始实施", "补充内容", "暂不决定"]],
+	] as const)("%s 展示对应选项，补充只返回决策，不创建输入框或覆盖草稿", async (mode, options) => {
 		const f = apiFixture(mode);
 		const file = { path: ".pi/taropi/plans/中文计划.md" } as PlanFile;
-		expect(await showPlanDecision(f.ctx, file)).toBe("execute");
-		f.select.mockResolvedValueOnce("补充内容"); expect(await showPlanDecision(f.ctx, file)).toBe("supplement");
+		expect(await showPlanDecision(f.ctx, decision(file))).toBe("execute");
+		f.select.mockResolvedValueOnce("补充内容"); expect(await showPlanDecision(f.ctx, decision(file))).toBe("supplement");
 		for (const choice of ["暂不决定", undefined, "非法响应"]) {
-			f.select.mockResolvedValueOnce(choice); expect(await showPlanDecision(f.ctx, file)).toBe("cancelled");
+			f.select.mockResolvedValueOnce(choice); expect(await showPlanDecision(f.ctx, decision(file))).toBe("cancelled");
 		}
-		expect(f.select).toHaveBeenCalledWith(expect.stringContaining(file.path), ["开始实施", "补充内容", "暂不决定"], { signal: undefined });
+		expect(f.select).toHaveBeenCalledWith(expect.stringContaining(file.path), [...options], { signal: undefined });
+		expect(f.select.mock.calls[0]?.[0]).toContain("使用编辑器打开");
 		for (const method of [f.input, f.custom, f.setEditorText, f.setEditorComponent, f.pasteToEditor]) expect(method).not.toHaveBeenCalled();
 	});
 	it("没有 UI 拒绝批准；已中断不弹框；未保存的路径不冒充成功", async () => {
 		const f = apiFixture("rpc");
 		await expect(showPlanDecision({ ...f.ctx, hasUI: false })).rejects.toThrow("没有确认 UI");
 		const controller = new AbortController(); controller.abort();
-		expect(await showPlanDecision(f.ctx, undefined, controller.signal)).toBe("cancelled");
+		expect(await showPlanDecision(f.ctx, { signal: controller.signal })).toBe("cancelled");
 		expect(f.select).not.toHaveBeenCalled();
 		await showPlanDecision(f.ctx);
 		expect(f.select.mock.calls[0]?.[0]).toContain("计划文件: 未保存");
@@ -89,17 +97,51 @@ describe("计划原生确认 UI", () => {
 	it("确认时中断优先于实施；只吞已中断的 AbortError，真正的 UI 错误保持可见", async () => {
 		const f = apiFixture("rpc"); const controller = new AbortController();
 		f.select.mockImplementationOnce(async () => { controller.abort(); return "开始实施"; });
-		expect(await showPlanDecision(f.ctx, undefined, controller.signal)).toBe("cancelled");
+		expect(await showPlanDecision(f.ctx, { signal: controller.signal })).toBe("cancelled");
 		f.select.mockRejectedValueOnce(new Error("连接断开"));
 		await expect(showPlanDecision(f.ctx)).rejects.toThrow("连接断开");
 		const aborted = new AbortController();
 		f.select.mockImplementationOnce(async () => { aborted.abort(); throw new DOMException("取消", "AbortError"); });
-		expect(await showPlanDecision(f.ctx, undefined, aborted.signal)).toBe("cancelled");
+		expect(await showPlanDecision(f.ctx, { signal: aborted.signal })).toBe("cancelled");
+	});
+	it.each(["开始实施", "补充内容", "暂不决定"] as const)("TUI 打开编辑器后回到确认框，可继续选择 %s", async (choice) => {
+		const f = apiFixture("tui");
+		const file = { path: ".pi/taropi/plans/旧标题.md" } as PlanFile;
+		const edited: string[] = [];
+		const openEditor = vi.fn()
+			.mockResolvedValueOnce({ status: "unchanged", text: "原计划" })
+			.mockResolvedValueOnce({ status: "updated", text: "计划标题：新标题\n1. 新步骤" });
+		f.select.mockResolvedValueOnce("使用编辑器打开").mockResolvedValueOnce("使用编辑器打开").mockResolvedValueOnce(choice);
+		const decisionResult = await showPlanDecision(f.ctx, decision(file, {
+			planText: "原计划",
+			openEditor,
+			onPlanEdited: (text) => { edited.push(text); file.path = ".pi/taropi/plans/新标题.md"; },
+		}));
+		expect(decisionResult).toBe(choice === "开始实施" ? "execute" : choice === "补充内容" ? "supplement" : "cancelled");
+		expect(openEditor).toHaveBeenCalledTimes(2);
+		expect(edited).toEqual(["计划标题：新标题\n1. 新步骤"]);
+		expect(f.select.mock.calls[2]?.[0]).toContain(file.path);
+		expect(f.notify).not.toHaveBeenCalled();
+	});
+	it("编辑器失败后告警并回到确认框；编辑期间中断后不再弹框", async () => {
+		const f = apiFixture("tui");
+		const openEditor = vi.fn().mockResolvedValueOnce({ status: "failed", message: "命令不存在" });
+		f.select.mockResolvedValueOnce("使用编辑器打开").mockResolvedValueOnce("暂不决定");
+		expect(await showPlanDecision(f.ctx, decision(undefined, { openEditor }))).toBe("cancelled");
+		expect(f.notify).toHaveBeenCalledWith(expect.stringContaining("命令不存在"), "warning");
+		expect(f.select).toHaveBeenCalledTimes(2);
+		const controller = new AbortController();
+		openEditor.mockImplementationOnce(async () => { controller.abort(); return { status: "updated", text: "1. 过期" }; });
+		f.select.mockResolvedValueOnce("使用编辑器打开");
+		const onPlanEdited = vi.fn();
+		expect(await showPlanDecision(f.ctx, { signal: controller.signal, openEditor, onPlanEdited })).toBe("cancelled");
+		expect(onPlanEdited).not.toHaveBeenCalled();
+		expect(f.select).toHaveBeenCalledTimes(3);
 	});
 	it.each(["\x1b", "\x03"])("真实原生选择框取消键 %j 恢复同一个主编辑器和草稿", async (key) => {
 		const f = nativeFixture(); const controller = new AbortController();
 		const remove = vi.spyOn(controller.signal, "removeEventListener");
-		const pending = showPlanDecision(f.ctx, undefined, controller.signal);
+		const pending = showPlanDecision(f.ctx, { signal: controller.signal });
 		expect(f.focus()).toBe(f.mode.extensionSelector);
 		f.mode.extensionSelector!.handleInput(key);
 		expect(await pending).toBe("cancelled");
@@ -114,7 +156,7 @@ describe("计划原生确认 UI", () => {
 		f.editor.onPasteImage = pasteImage;
 		f.editor.onAction("app.editor.external", externalEditor);
 		const pending = showPlanDecision(f.ctx);
-		f.mode.extensionSelector!.handleInput("\x0e"); f.mode.extensionSelector!.handleInput("\x19");
+		f.mode.extensionSelector!.handleInput("\x0e"); f.mode.extensionSelector!.handleInput("\x0e"); f.mode.extensionSelector!.handleInput("\x19");
 		expect(await pending).toBe("supplement"); expect(f.focus()).toBe(f.editor);
 		f.editor.setText("");
 		f.editor.handleInput("\x1b[200~多行粘贴\n图片说明\x1b[201~");
@@ -129,7 +171,7 @@ describe("计划原生确认 UI", () => {
 	});
 	it("原生选择框在窄屏折行中文路径", async () => {
 		const f = nativeFixture();
-		const pending = showPlanDecision(f.ctx, { path: `.pi/taropi/plans/${"中文路径".repeat(20)}.md` } as PlanFile);
+		const pending = showPlanDecision(f.ctx, decision({ path: `.pi/taropi/plans/${"中文路径".repeat(20)}.md` } as PlanFile));
 		for (const width of [10, 40, 80]) for (const line of f.mode.extensionSelector!.render(width)) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
 		f.mode.extensionSelector!.handleInput("\x1b"); expect(await pending).toBe("cancelled");
 	});
@@ -137,7 +179,7 @@ describe("计划原生确认 UI", () => {
 		const f = nativeFixture();
 		f.editor.setAutocompleteProvider(new CombinedAutocompleteProvider([{ name: "help", description: "测试命令" }], "/nonexistent-autocomplete-fixture"));
 		const pending = showPlanDecision(f.ctx);
-		f.mode.extensionSelector!.handleInput("\x1b[B"); f.mode.extensionSelector!.handleInput("\r");
+		f.mode.extensionSelector!.handleInput("\x1b[B"); f.mode.extensionSelector!.handleInput("\x1b[B"); f.mode.extensionSelector!.handleInput("\r");
 		expect(await pending).toBe("supplement");
 		f.editor.setText("/hel"); f.editor.handleInput("\t");
 		for (let attempt = 0; attempt < 40 && !f.editor.isShowingAutocomplete(); attempt++) await new Promise((resolve) => setTimeout(resolve, 5));
@@ -155,7 +197,7 @@ describe("计划原生确认 UI", () => {
 	});
 	it("真实原生选择框响应 AbortSignal，恢复焦点且不丢失草稿", async () => {
 		const f = nativeFixture(); const controller = new AbortController();
-		const pending = showPlanDecision(f.ctx, undefined, controller.signal);
+		const pending = showPlanDecision(f.ctx, { signal: controller.signal });
 		controller.abort(); expect(await pending).toBe("cancelled");
 		expect(f.mode.extensionSelector).toBeUndefined(); expect(f.focus()).toBe(f.editor);
 		expect(f.editor.getText()).toBe("未发送草稿");
