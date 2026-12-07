@@ -13,6 +13,7 @@ import {
   FG, COMMENT, PINK, GREEN, ORANGE, CYAN, PURPLE, YELLOW, BLUE,
   R, D, SEP, DIVIDER, hudTheme,
 } from "./theme.ts";
+import { collectUsageTotalsFromEntries, resetContextEstimateCache, resolveContextUsage, type ContextEstimateCache, type ResolvedContextUsage } from "./context-usage.ts";
 import { HUD_EVENTS, HUD_PROTOCOL_VERSION, type HudPanelProvider, type HudRefreshRequest } from "./protocol.ts";
 import { HudPanelRegistry } from "./registry.ts";
 import { AgentSessionPresenceStore, groupAgentDirectories, type AgentSessionStatus } from "./session-presence.ts";
@@ -53,6 +54,7 @@ let presence: AgentSessionPresenceStore | undefined;
 let cumInputTokens = 0;
 let cumCacheReadTokens = 0;
 let cumCacheWriteTokens = 0;
+const contextEstimateCache: ContextEstimateCache = {};
 let latestCtx: ExtensionContext | undefined;
 let hudRenderSuspended = false;
 let pendingHudResume: ReturnType<typeof setTimeout> | undefined;
@@ -159,11 +161,46 @@ function fmtDuration(milliseconds: number): string {
   return `${hours}h ${minutes % 60}m`;
 }
 
-// formatUsageSummary 拼出 Token 用量、缓存命中率和可选会话时长。
-export function formatUsageSummary(tokens: number, hitRatePercent: number, elapsedMs?: number): string {
-  const summary = `${c(I_TOK, CYAN)} ${c(fmtTokens(tokens), FG)} ${c(I_HIT, PURPLE)} ${c(`${hitRatePercent.toFixed(0)}%`, FG)}`;
+// formatUsageSummary 拼出 Token 用量、缓存命中率和可选会话时长；估算值加 ~，未知用量显示 ?。
+export function formatUsageSummary(tokens: number | null, hitRatePercent: number, elapsedMs?: number, estimated = false): string {
+  const tokenLabel = tokens !== null && Number.isFinite(tokens) ? estimated ? `~${fmtTokens(tokens)}` : fmtTokens(tokens) : "?";
+  const summary = `${c(I_TOK, CYAN)} ${c(tokenLabel, FG)} ${c(I_HIT, PURPLE)} ${c(`${hitRatePercent.toFixed(0)}%`, FG)}`;
   if (elapsedMs === undefined || !Number.isFinite(elapsedMs) || elapsedMs < 0) return summary;
   return `${summary} ${c(I_CLOCK, COMMENT)} ${c(fmtDuration(elapsedMs), COMMENT)}`;
+}
+
+function contextWindowLabel(contextWindow: number): string {
+  if (contextWindow >= 1_000_000) return `${(contextWindow / 1_000_000).toFixed(1)}M`;
+  if (contextWindow >= 1000) return `${Math.round(contextWindow / 1000)}k`;
+  return "";
+}
+
+function appendContextUsage(parts: string[], usage: ResolvedContextUsage, hitRatePercent: number, elapsedMs?: number): void {
+  const tokens = usage.tokens;
+  const percent = usage.percent;
+  const known = usage.kind !== "unknown" && percent !== null && tokens !== null;
+  const barPercent = known ? percent : 0;
+  const percentText = known ? `${usage.kind === "estimated" ? "~" : ""}${percent.toFixed(1)}%` : "?";
+  let contextText = `${c(I_CTX, CYAN)} ${ctxBar(barPercent, 10)} ${c(percentText, ctxPctColor(barPercent))}`;
+  const windowLabel = contextWindowLabel(usage.contextWindow);
+  if (windowLabel) contextText += ` ${dim(`(${windowLabel})`)}`;
+  parts.push(contextText);
+  parts.push(formatUsageSummary(known ? tokens : null, hitRatePercent, elapsedMs, known && usage.kind === "estimated"));
+}
+
+// loadUsageTotals 用当前会话条目重建累计命中率；读不到条目时归零。
+function loadUsageTotals(ctx: ExtensionContext): void {
+  let entries: readonly unknown[] | undefined;
+  try {
+    const loaded = ctx.sessionManager.getEntries?.();
+    if (Array.isArray(loaded)) entries = loaded;
+  } catch {
+    entries = undefined;
+  }
+  const totals = collectUsageTotalsFromEntries(entries);
+  cumInputTokens = totals.input;
+  cumCacheReadTokens = totals.cacheRead;
+  cumCacheWriteTokens = totals.cacheWrite;
 }
 
 async function getGit(directory: string): Promise<GitStatus | null> {
@@ -244,20 +281,12 @@ async function buildHud(ctx: ExtensionContext): Promise<string[]> {
   parts.push(formatModel());
 
   try {
-    const usage = ctx.getContextUsage();
+    const usage = resolveContextUsage(ctx, contextEstimateCache);
     if (usage) {
-      const percent = usage.percent ?? 0;
-      const contextWindow = usage.contextWindow ?? 0;
-      const windowLabel = contextWindow >= 1_000_000
-        ? `${(contextWindow / 1_000_000).toFixed(1)}M`
-        : contextWindow >= 1000 ? `${Math.round(contextWindow / 1000)}k` : "";
-      let contextText = `${c(I_CTX, CYAN)} ${ctxBar(percent, 10)} ${c(`${percent.toFixed(1)}%`, ctxPctColor(percent))}`;
-      if (windowLabel) contextText += ` ${dim(`(${windowLabel})`)}`;
-      parts.push(contextText);
       const cacheTotal = cumInputTokens + cumCacheReadTokens + cumCacheWriteTokens;
       const cacheHitRate = cacheTotal > 0 ? (cumCacheReadTokens / cacheTotal) * 100 : 0;
       const elapsed = sessionStartTime > 0 ? Date.now() - sessionStartTime : undefined;
-      parts.push(formatUsageSummary(usage.tokens ?? 0, cacheHitRate, elapsed));
+      appendContextUsage(parts, usage, cacheHitRate, elapsed);
     }
   } catch {
     // 上下文用量暂不可用时保留其他基础信息。
@@ -457,6 +486,7 @@ export function registerHud(pi: ExtensionAPI): void {
   pi.events.emit(HUD_EVENTS.hostReady, { version: HUD_PROTOCOL_VERSION });
 
   pi.on("session_shutdown", (_event, ctx) => {
+    resetContextEstimateCache(contextEstimateCache);
     panels.invalidate();
     latestCtx = undefined;
     const activePresence = presence;
@@ -480,9 +510,8 @@ export function registerHud(pi: ExtensionAPI): void {
     cwd = ctx.cwd;
     agentRunActive = false;
     waitingForUser = false;
-    cumInputTokens = 0;
-    cumCacheReadTokens = 0;
-    cumCacheWriteTokens = 0;
+    resetContextEstimateCache(contextEstimateCache);
+    loadUsageTotals(ctx);
     modelProvider = ctx.model?.provider ?? "";
     modelId = ctx.model?.id ?? "";
     if (ctx.mode === "tui") {
@@ -509,6 +538,12 @@ export function registerHud(pi: ExtensionAPI): void {
     updateUsageTotals(event.message);
     void refreshHud(ctx);
   });
+  pi.on("session_tree", (_event, ctx) => {
+    latestCtx = ctx;
+    resetContextEstimateCache(contextEstimateCache);
+    loadUsageTotals(ctx);
+    void refreshHud(ctx);
+  });
   pi.on("agent_start", (_event, ctx) => {
     latestCtx = ctx;
     agentRunActive = true;
@@ -530,6 +565,7 @@ export function registerHud(pi: ExtensionAPI): void {
     latestCtx = ctx;
     agentRunActive = false;
     syncPresence(ctx);
+    resetContextEstimateCache(contextEstimateCache);
     schedulePresenceResync(ctx);
     void refreshHud(ctx);
   });
