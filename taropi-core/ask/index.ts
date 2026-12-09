@@ -8,7 +8,7 @@ const ASK_MESSAGE = "taropi-ask";
 export function registerAsk(pi: ExtensionAPI): void {
 	registerCommandPromptRenderer(pi, ASK_MESSAGE);
 	pi.registerCommand("ask", {
-		description: "用详细例子和可核对证据回答这一个问题：/ask 问题",
+		description: "先查证，用字符图或具体数据示意直接回答：/ask 问题",
 		handler: async (args, ctx) => {
 			const question = args.trim();
 			if (!question) {
