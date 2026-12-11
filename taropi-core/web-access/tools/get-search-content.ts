@@ -6,6 +6,7 @@ import { loadWebSearchConfig, resolveMaxInlineContentChars } from "../config.ts"
 import { findContent, type FindMode } from "../content/find.ts";
 import { getResult, type QueryResultData } from "../content/storage.ts";
 import { getResearchArtifact } from "../research/source-check.ts";
+import { createCompactToolRenderers, detailNumber, detailText, formatCompactChars, quoteCompact, truncateSingleLine, type CompactSummaryInput } from "./render.ts";
 
 const GetSearchContentParams = Type.Object({
   responseId: Type.String({ description: "The responseId from web_search, fetch_content, or source_check" }),
@@ -25,6 +26,56 @@ function formatFullResults(queryData: QueryResultData): string {
   return lines.join("\n");
 }
 
+function formatFindText(value: unknown): string | undefined {
+  const texts = Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string" && item.trim() !== "")
+    : typeof value === "string" && value.trim() ? [value] : [];
+  if (texts.length === 0) return undefined;
+  return `find=${texts.map((text) => quoteCompact(text)).join(", ")}`;
+}
+
+function formatGetSearchContentCall(args: {
+  responseId?: string;
+  query?: string;
+  queryIndex?: number;
+  url?: string;
+  urlIndex?: number;
+  offset?: number;
+  limit?: number;
+  findText?: string | string[];
+}): string {
+  const parts: string[] = [];
+  if (typeof args.responseId === "string" && args.responseId.trim()) parts.push(args.responseId.trim().replace(/\s+/g, " "));
+  if (typeof args.query === "string" && args.query.trim()) parts.push(`query=${quoteCompact(args.query)}`);
+  if (typeof args.queryIndex === "number" && Number.isInteger(args.queryIndex) && args.queryIndex >= 0) parts.push(`query#${args.queryIndex}`);
+  if (typeof args.url === "string" && args.url.trim()) parts.push(`url=${args.url.trim().replace(/\s+/g, " ")}`);
+  if (typeof args.urlIndex === "number" && Number.isInteger(args.urlIndex) && args.urlIndex >= 0) parts.push(`url#${args.urlIndex}`);
+  const find = formatFindText(args.findText);
+  if (find) parts.push(find);
+  if (typeof args.offset === "number" || typeof args.limit === "number") {
+    const start = typeof args.offset === "number" ? String(args.offset) : "";
+    const end = typeof args.limit === "number" ? String(args.limit) : "";
+    parts.push(`${start}..${end}`);
+  }
+  return parts.join(" ");
+}
+
+function summarizeGetSearchContent(input: CompactSummaryInput<unknown>): { failed: boolean; text: string } {
+  if (input.isPartial) return { failed: false, text: "Running" };
+  const details = input.details;
+  const error = detailText(details, "error");
+  if (input.isError || error) return { failed: true, text: error ? truncateSingleLine(error, 80) : "" };
+  if (typeof details?.matchCount === "number") {
+    const matches = detailNumber(details, "matchCount");
+    return { failed: false, text: `${matches} ${matches === 1 ? "match" : "matches"}` };
+  }
+  if (typeof details?.returnedChars === "number") {
+    const truncated = details.truncated === true ? ", truncated" : "";
+    return { failed: false, text: `${formatCompactChars(detailNumber(details, "returnedChars"))}${truncated}` };
+  }
+  return { failed: false, text: "" };
+}
+
 /** createGetSearchContentTool 构造 get_search_content 工具定义 */
 export function createGetSearchContentTool(): ToolDefinition<typeof GetSearchContentParams> {
   return {
@@ -33,6 +84,7 @@ export function createGetSearchContentTool(): ToolDefinition<typeof GetSearchCon
     description: "Retrieve bounded content slices or find matching passages in a previous web_search, fetch_content, or source_check call.",
     promptSnippet: "Use after web_search/fetch_content/source_check to retrieve stored content via responseId. Use findText to locate passages without paging through the full content.",
     parameters: GetSearchContentParams,
+    ...createCompactToolRenderers("get_search_content", { formatCall: formatGetSearchContentCall, summarize: summarizeGetSearchContent }),
     async execute(_callId, params) {
       const findMode: FindMode = (params.findMode as FindMode) ?? "case-insensitive";
       const findQueries = params.findText === undefined ? undefined : Array.isArray(params.findText) ? params.findText : [params.findText];

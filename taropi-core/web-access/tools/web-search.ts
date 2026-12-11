@@ -8,6 +8,7 @@ import { generateSearchSummary } from "../model/summary.ts";
 import { normalizeProviderSelection, resolveRequestedProvider, search } from "../search/index.ts";
 import { generateId, storeResult, type QueryResultData } from "../content/storage.ts";
 import { SEARCH_PROVIDER_IDS, type SearchOptions } from "../types.ts";
+import { createCompactToolRenderers, detailNumber, detailText, positiveInt, quoteCompact, truncateSingleLine, type CompactSummaryInput } from "./render.ts";
 
 function normalizeQueryList(raw: unknown[]): string[] {
   const normalized: string[] = [];
@@ -54,6 +55,29 @@ const WebSearchParams = Type.Object({
   workflow: Type.Optional(StringEnum(["none", "auto-summary"] as const, { description: "none (default) = return raw results; auto-summary = generate a summary using the current Pi model without interactive review" })),
 });
 
+function formatWebSearchCall(args: { query?: string; queries?: string[]; numResults?: number }): string {
+  const raw = Array.isArray(args.queries) ? args.queries : args.query !== undefined ? [args.query] : [];
+  const queries = raw.filter((query): query is string => typeof query === "string").map((query) => query.trim()).filter(Boolean);
+  if (queries.length === 0) return "";
+  const body = queries.map((query) => quoteCompact(query)).join(", ");
+  const num = positiveInt(args.numResults);
+  return num === undefined ? body : `${body} (num=${num})`;
+}
+
+function summarizeWebSearch(input: CompactSummaryInput<unknown>): { failed: boolean; text: string } {
+  const details = input.details;
+  if (input.isPartial) return { failed: false, text: details?.phase === "generating-summary" ? "Generating summary" : "Running" };
+  const queryCount = detailNumber(details, "queryCount");
+  const successful = detailNumber(details, "successfulQueries");
+  const totalResults = detailNumber(details, "totalResults");
+  const error = detailText(details, "error");
+  const failed = input.isError || Boolean(error) || (queryCount > 0 && successful === 0);
+  if (failed) return { failed: true, text: error ? truncateSingleLine(error, 80) : queryCount > 0 ? `0/${queryCount} queries` : "" };
+  const results = `${totalResults} ${totalResults === 1 ? "result" : "results"}`;
+  if (queryCount > 1) return { failed: false, text: `${successful}/${queryCount} queries, ${results}` };
+  return { failed: false, text: results };
+}
+
 /** createWebSearchTool 构造 web_search 工具定义 */
 export function createWebSearchTool(): ToolDefinition<typeof WebSearchParams> {
   return {
@@ -62,6 +86,7 @@ export function createWebSearchTool(): ToolDefinition<typeof WebSearchParams> {
     description: `Search the web with Brave, Exa, or OpenAI. Provider arrays run simultaneously. By default, returns source-linked search results or provider answers. For comprehensive research, prefer queries (plural) with 2-4 varied angles over a single query. When includeContent is true, full page content is fetched in the background. Set workflow to "auto-summary" to generate a summary using the current Pi model. The configured provider is used when provider is omitted or set to auto.`,
     promptSnippet: "Use for web research questions. Prefer {queries:[...]} with 2-4 varied angles over a single query for broader coverage. Omit provider unless explicitly overriding the configured default.",
     parameters: WebSearchParams,
+    ...createCompactToolRenderers("web_search", { formatCall: formatWebSearchCall, summarize: summarizeWebSearch }),
     async execute(_callId, params, signal, onUpdate, ctx) {
       const rawQueryList = Array.isArray(params.queries) ? params.queries : params.query !== undefined ? [params.query] : [];
       const queryList = normalizeQueryList(rawQueryList);

@@ -6,6 +6,7 @@ import { fetchAllContent } from "../fetch/index.ts";
 import { normalizeProviderSelection, resolveRequestedProvider, search } from "../search/index.ts";
 import { buildResearchArtifact, storeResearchArtifact, type ResearchArtifact } from "../research/source-check.ts";
 import { SEARCH_PROVIDER_IDS, type SearchResult } from "../types.ts";
+import { createCompactToolRenderers, detailNumber, detailText, positiveInt, quoteCompact, truncateSingleLine, type CompactSummaryInput } from "./render.ts";
 
 const ProviderSchema = Type.Union([StringEnum(["auto", ...SEARCH_PROVIDER_IDS] as const), Type.Array(StringEnum(SEARCH_PROVIDER_IDS), { minItems: 1 })], {
   description: `Search provider or list of providers to search simultaneously; supported: ${SEARCH_PROVIDER_IDS.join(", ")}`,
@@ -36,6 +37,25 @@ function formatArtifact(artifact: ResearchArtifact): string {
   return lines.join("\n");
 }
 
+function formatSourceCheckCall(args: { claim?: string; numResults?: number }): string {
+  if (typeof args.claim !== "string" || !args.claim.trim()) return "";
+  const body = quoteCompact(args.claim);
+  const num = positiveInt(args.numResults);
+  return num === undefined ? body : `${body} (num=${num})`;
+}
+
+function summarizeSourceCheck(input: CompactSummaryInput<unknown>): { failed: boolean; text: string } {
+  if (input.isPartial) return { failed: false, text: "Running" };
+  const details = input.details;
+  const error = detailText(details, "error");
+  if (input.isError || error) return { failed: true, text: error ? truncateSingleLine(error, 80) : "" };
+  const sources = detailNumber(details, "sourceCount");
+  const passages = detailNumber(details, "passageCount");
+  const sourceText = `${sources} ${sources === 1 ? "source" : "sources"}`;
+  if (passages > 0) return { failed: false, text: `${sourceText}, ${passages} ${passages === 1 ? "passage" : "passages"}` };
+  return { failed: false, text: sourceText };
+}
+
 /** createSourceCheckTool 构造 source_check 工具定义 */
 export function createSourceCheckTool(): ToolDefinition<typeof SourceCheckParams> {
   return {
@@ -44,6 +64,7 @@ export function createSourceCheckTool(): ToolDefinition<typeof SourceCheckParams
     description: "Gather web sources for a claim and return a bounded machine-readable research artifact with exact passage citations for manual review.",
     promptSnippet: "Gather structured source evidence and passage-level citations for manual semantic review of a claim.",
     parameters: SourceCheckParams,
+    ...createCompactToolRenderers("source_check", { formatCall: formatSourceCheckCall, summarize: summarizeSourceCheck }),
     async execute(_callId, params, signal, _onUpdate, ctx) {
       const claim = params.claim.trim();
       if (!claim) return { content: [{ type: "text", text: "Error: 'claim' is required." }], details: { error: "Missing claim" } };

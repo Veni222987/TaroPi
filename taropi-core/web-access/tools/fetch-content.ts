@@ -8,6 +8,7 @@ import { resolveAuthFetchProfile } from "../auth/auth-fetch.ts";
 import { answerFromPage } from "../model/page-answer.ts";
 import { generateId, storeFetchResult, type StoredSearchData } from "../content/storage.ts";
 import type { ExtractedContent, ExtractOptions } from "../types.ts";
+import { createCompactToolRenderers, detailNumber, detailText, formatCompactChars, truncateSingleLine, type CompactSummaryInput } from "./render.ts";
 
 const FetchContentParams = Type.Object({
   url: Type.Optional(Type.String({ description: "Single URL to fetch" })),
@@ -31,6 +32,35 @@ function initialSlice(content: string, maxChars: number): { text: string; trunca
   return { text: content.slice(0, maxChars), truncated: true };
 }
 
+function formatFetchCall(args: { url?: string; urls?: string[] }): string {
+  const many = Array.isArray(args.urls) ? args.urls : [];
+  const single = typeof args.url === "string" ? [args.url] : [];
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  for (const value of [...many, ...single]) {
+    if (typeof value !== "string") continue;
+    const url = value.trim();
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    urls.push(url);
+  }
+  return urls.join(", ");
+}
+
+function summarizeFetch(input: CompactSummaryInput<unknown>): { failed: boolean; text: string } {
+  if (input.isPartial) return { failed: false, text: "Running" };
+  const details = input.details;
+  const urlCount = detailNumber(details, "urlCount");
+  const successful = detailNumber(details, "successful");
+  const error = detailText(details, "error");
+  const failed = input.isError || Boolean(error) || (urlCount > 0 && successful === 0);
+  if (failed) return { failed: true, text: error ? truncateSingleLine(error, 80) : urlCount > 0 ? `0/${urlCount} URLs` : "" };
+  const chars = formatCompactChars(detailNumber(details, "totalChars"));
+  const truncated = details?.truncated === true ? ", truncated" : "";
+  if (urlCount > 1) return { failed: false, text: `${successful}/${urlCount} URLs, ${chars}${truncated}` };
+  return { failed: false, text: `${chars}${truncated}` };
+}
+
 /** createFetchContentTool 构造 fetch_content 工具定义 */
 export function createFetchContentTool(): ToolDefinition<typeof FetchContentParams> {
   return {
@@ -39,6 +69,7 @@ export function createFetchContentTool(): ToolDefinition<typeof FetchContentPara
     description: "Fetch URL(s). Supports readable/raw/answer modes, direct image URLs, GitHub repositories, and local PDF text extraction.",
     promptSnippet: "Use to fetch URL content, direct images, GitHub repos, and PDFs.",
     parameters: FetchContentParams,
+    ...createCompactToolRenderers("fetch_content", { formatCall: formatFetchCall, summarize: summarizeFetch }),
     async execute(_callId, params, signal, onUpdate, ctx): Promise<AgentToolResult<Record<string, unknown>>> {
       const config = loadWebSearchConfig();
       let fetchModeConfig: ReturnType<typeof resolveFetchModeConfig>;

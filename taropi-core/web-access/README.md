@@ -55,6 +55,17 @@ web-access/
 
 本模块的能力范围参考了 [nicobailon/pi-web-access](https://github.com/nicobailon/pi-web-access)（MIT 许可，见本目录 [`LICENSE`](./LICENSE)）的设计，不依赖、不引用其代码，以自组件重新实现，仅保留 Brave/Exa/OpenAI 三个搜索来源。
 
+## 紧凑展示
+
+四个工具使用与 `pi-compact-tools` 相同的紧凑行：没有背景色块，调用行只保留关键参数，结果默认折叠为一行 `└─ Done/Failed` 摘要。点击该行或按展开快捷键（默认 `Ctrl+O`）查看完整正文。超出终端宽度时，调用行用 ` │ ` 续行。
+
+| 工具 | 调用行 | 折叠摘要 |
+|------|--------|----------|
+| `web_search` | 查询词，以及显式传入的 `num=N` | 查询数与结果数 |
+| `fetch_content` | URL | 字符数；多个 URL 时附带成功数 |
+| `get_search_content` | `responseId` 与定位参数 | 命中数或返回字符数 |
+| `source_check` | 断言，以及显式传入的 `num=N` | 来源数与引用片段数 |
+
 ## 测试
 
 单元测试与源码相邻（`*.test.ts`），覆盖配置解析、密钥解析、SSRF/代理、provider 选择与回退、内容查找与缓存、authFetch 边界、四个工具的关键行为。执行 `npm test` 或仓库根目录的 `make test`（含覆盖率报告）。
