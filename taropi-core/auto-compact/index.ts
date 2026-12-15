@@ -56,14 +56,22 @@ export function registerAutoCompact(pi: ExtensionAPI): void {
         ctx.ui.notify("用法: /auto-compact [status|clear]", "warning");
         return;
       }
-      const edited = await ctx.ui.custom<AutoCompactRule[] | null>(
-        (_tui, _theme, _keybindings, done) => new AutoCompactPanel(runtime.snapshot(), done),
-        { overlay: true, overlayOptions: { anchor: "center", width: 72 } },
-      );
-      if (!edited) return;
-      runtime.save(edited, ctx);
-      hud.render();
-      ctx.ui.notify(`已保存 ${edited.length} 条自动压缩策略`, "info");
+      let panel: AutoCompactPanel | undefined;
+      try {
+        const edited = await ctx.ui.custom<AutoCompactRule[] | null>(
+          (tui, theme, _keybindings, done) => {
+            panel = new AutoCompactPanel(runtime.snapshot(), done, { tui, theme });
+            return panel;
+          },
+          { overlay: true, overlayOptions: { anchor: "center", width: 72 } },
+        );
+        if (!edited) return;
+        runtime.save(edited, ctx);
+        hud.render();
+        ctx.ui.notify(`已保存 ${edited.length} 条自动压缩策略`, "info");
+      } finally {
+        panel?.dispose();
+      }
     },
   });
 

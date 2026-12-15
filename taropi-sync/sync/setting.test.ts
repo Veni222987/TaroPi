@@ -71,7 +71,45 @@ describe("/sync-setting", () => {
     expect(loadSyncConfig().config.autoSync).toBe(false);
 
     await command.handler("", {} as ExtensionCommandContext);
-    expect(notify).toHaveBeenCalledWith(expect.stringContaining("规则：2 条"), "info");
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("规则：6 条"), "info");
+  });
+
+  it("reset 恢复默认规则并保留仓库与自动同步开关", async () => {
+    const { command, notify } = setup();
+    saveSyncConfig({
+      version: 1,
+      repo: "git@github.com:user/pi-sync.git",
+      autoSync: false,
+      rules: [{ path: "settings.json", keys: ["theme"] }, { path: "PREAMBLE.md" }],
+    });
+    await command.handler("reset", {} as ExtensionCommandContext);
+    const saved = loadSyncConfig().config;
+    expect(saved.repo).toBe("git@github.com:user/pi-sync.git");
+    expect(saved.autoSync).toBe(false);
+    expect(saved.rules.map((rule) => rule.path)).toEqual([
+      "keybindings.json",
+      "permissions.json",
+      "plan.json",
+      "web-search.json",
+      "ask-user-question.json",
+      "compact-tools.json",
+    ]);
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("已恢复默认规则（共 6 条）"), "info");
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("自动同步已关闭"), "info");
+
+    await command.handler("reset extra", {} as ExtensionCommandContext);
+    expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("用法"), "warning");
+  });
+
+  it("选择器可以恢复默认规则", async () => {
+    const select = vi.fn().mockResolvedValueOnce("恢复默认规则");
+    const { command } = setup({ select });
+    saveSyncConfig({ version: 1, repo: "git@github.com:user/pi-sync.git", autoSync: true, rules: [{ path: "settings.json" }] });
+    await command.handler("", {} as ExtensionCommandContext);
+    const saved = loadSyncConfig().config;
+    expect(saved.repo).toBe("git@github.com:user/pi-sync.git");
+    expect(saved.rules).toHaveLength(6);
+    expect(saved.rules.map((rule) => rule.path)).not.toContain("settings.json");
   });
 
   it("关闭自动同步时设置仓库会提醒先开启", async () => {
@@ -86,6 +124,9 @@ describe("/sync-setting", () => {
     expect(command.getArgumentCompletions?.("au")).toEqual([
       expect.objectContaining({ value: "auto on" }),
       expect.objectContaining({ value: "auto off" }),
+    ]);
+    expect(command.getArgumentCompletions?.("reset")).toEqual([
+      expect.objectContaining({ value: "reset" }),
     ]);
     expect(command.getArgumentCompletions?.("unknown")).toBeNull();
   });

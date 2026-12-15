@@ -25,6 +25,21 @@ describe("同步配置", () => {
     expect(loaded.config.autoSync).toBe(true);
   });
 
+  it("默认规则同步快捷键和插件设置，不同步 settings、模型别名和 PREAMBLE", () => {
+    expect(DEFAULT_RULES).toEqual([
+      { path: "keybindings.json" },
+      { path: "permissions.json" },
+      { path: "plan.json" },
+      { path: "web-search.json" },
+      { path: "ask-user-question.json" },
+      { path: "compact-tools.json" },
+    ]);
+    const paths = DEFAULT_RULES.map((rule) => rule.path);
+    expect(paths).not.toContain("settings.json");
+    expect(paths).not.toContain("model-aliases.json");
+    expect(paths).not.toContain("PREAMBLE.md");
+  });
+
   it("损坏 JSON 回退默认值并说明原因", () => {
     const file = configFile();
     writeFileSync(file, "{broken", "utf8");

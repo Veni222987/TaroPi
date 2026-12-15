@@ -14,20 +14,13 @@ export interface SyncConfig {
   rules: SyncRule[];
 }
 
-export const DEFAULT_SETTING_KEYS = [
-  "theme",
-  "hideThinkingBlock",
-  "outputPad",
-  "editorPaddingX",
-  "doubleEscapeAction",
-  "steeringMode",
-  "treeFilterMode",
-  "showHardwareCursor",
-];
-
 export const DEFAULT_RULES: SyncRule[] = [
   { path: "keybindings.json" },
-  { path: "settings.json", keys: [...DEFAULT_SETTING_KEYS] },
+  { path: "permissions.json" },
+  { path: "plan.json" },
+  { path: "web-search.json" },
+  { path: "ask-user-question.json" },
+  { path: "compact-tools.json" },
 ];
 
 // SYNC_REPO_COMPONENT Git 仓库里本插件占用的目录，与其他同步组件同级。
@@ -46,7 +39,7 @@ export function getSyncDirectory(): string {
   return join(getAgentDirectory(), "taropi", "sync");
 }
 
-// defaultSyncConfig 返回缺失配置时使用的默认值：自动同步开启，规则覆盖快捷键和 settings 偏好字段。
+// defaultSyncConfig 返回缺失配置时使用的默认值：自动同步开启，规则覆盖快捷键和 TaroPi 持久化插件设置（不含 settings.json、模型别名和 PREAMBLE）。
 export function defaultSyncConfig(): SyncConfig {
   return { version: 1, autoSync: true, rules: DEFAULT_RULES.map(cloneRule) };
 }
