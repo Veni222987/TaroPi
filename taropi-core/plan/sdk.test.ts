@@ -17,7 +17,12 @@ afterEach(() => {
 	for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
 
-async function fixture(cancelCompaction = false, pauseTitle = false) {
+interface FixtureOptions {
+	failPrePlanCompaction?: boolean;
+	prePlanSummary?: string;
+}
+
+async function fixture(cancelCompaction = false, pauseTitle = false, fixtureOptions: FixtureOptions = {}) {
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "plan-sdk-")); directories.push(cwd);
 	const agentDir = path.join(cwd, "agent"); fs.mkdirSync(agentDir);
 	const configPath = path.join(agentDir, "plan.json");
@@ -29,6 +34,8 @@ async function fixture(cancelCompaction = false, pauseTitle = false) {
 	let previous: Message[] = [];
 	let previousModel: string | undefined;
 	let compactCount = 0;
+	const compactModels: (string | undefined)[] = [];
+	const compactInstructions: (string | undefined)[] = [];
 	let startedAbort: (() => void) | undefined;
 	const abortStarted = new Promise<void>((resolve) => { startedAbort = resolve; });
 	const errors: string[] = [];
@@ -52,6 +59,17 @@ async function fixture(cancelCompaction = false, pauseTitle = false) {
 				const stream = createAssistantMessageEventStream();
 				const finish = (): void => stream.push({ type: "done", reason: "stop", message: response });
 				if (pauseTitle) finishTitle = finish; else queueMicrotask(finish);
+				return stream;
+			}
+			if (fixtureOptions.failPrePlanCompaction
+				&& messages.some((message) => message.role === "system" && JSON.stringify(message).includes("context summarization assistant"))) {
+				const response: AssistantMessage = {
+					role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [],
+					stopReason: "error", errorMessage: "压缩模型不可用", timestamp: Date.now(),
+					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				};
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() => stream.push({ type: "error", reason: "error", error: response }));
 				return stream;
 			}
 			if (previous.length && previousModel === model.id) {
@@ -121,11 +139,18 @@ async function fixture(cancelCompaction = false, pauseTitle = false) {
 		}), input: vi.fn(async () => "补充失败降级"),
 	} as unknown as ExtensionUIContext;
 	const compactionExtension = (pi: ExtensionAPI): void => {
-		pi.on("session_before_compact", (event) => {
+		pi.on("session_before_compact", (event, ctx) => {
 			compactCount++;
+			const isPrePlan = typeof event.customInstructions === "string" && event.customInstructions.includes("计划标题：");
+			compactModels.push(ctx.model?.id);
+			compactInstructions.push(event.customInstructions);
 			if (cancelCompaction) return { cancel: true };
+			if (fixtureOptions.failPrePlanCompaction && isPrePlan) return undefined;
 			previous = [];
-			return { compaction: { summary: "已确认计划，执行第一步", firstKeptEntryId: event.preparation.firstKeptEntryId, tokensBefore: event.preparation.tokensBefore } };
+			const summary = isPrePlan
+				? (fixtureOptions.prePlanSummary ?? "计划标题：预压计划\n已确认计划，执行第一步")
+				: "已确认计划，执行第一步";
+			return { compaction: { summary, firstKeptEntryId: event.preparation.firstKeptEntryId, tokensBefore: event.preparation.tokensBefore } };
 		});
 	};
 	async function open(selectedModel = model, restoreQueues = false): Promise<AgentSession> {
@@ -143,7 +168,7 @@ async function fixture(cancelCompaction = false, pauseTitle = false) {
 		});
 		return session;
 	}
-	return { open, runtime, cwd, sessionManager, requests, titleRequests, finishTitle: () => finishTitle?.(), errors, prefixErrors, notifications, restoredDrafts, ui, abortStarted, compactCount: () => compactCount };
+	return { open, runtime, cwd, settingsManager, sessionManager, requests, titleRequests, finishTitle: () => finishTitle?.(), errors, prefixErrors, notifications, restoredDrafts, ui, abortStarted, compactCount: () => compactCount, compactModels, compactInstructions };
 }
 
 async function eventually(check: () => boolean): Promise<void> {
@@ -155,6 +180,8 @@ describe("真实 AgentSession 缓存与恢复回归", () => {
 	it("多轮讨论后用指代参数 /plan，标题请求读取实际任务，submit 改名不改写历史", async () => {
 		const f = await fixture(); const session = await f.open();
 		try {
+			// 保持短会话不触发前置压缩，专注验证回退标题请求读取实际讨论。
+			f.settingsManager.applyOverrides({ compaction: { keepRecentTokens: 100_000 } });
 			await session.prompt("企业微信 /fs 改为 /rs 原地续接已有会话");
 			await session.prompt("本机和企业微信需要跨进程占用协调");
 			const before = structuredClone(session.messages);
@@ -210,6 +237,7 @@ describe("真实 AgentSession 缓存与恢复回归", () => {
 			await session.prompt("已有对话"); await session.prompt("/plan 修复缓存"); await session.waitForIdle();
 			expect(fs.existsSync(path.join(f.cwd, "implementation.txt"))).toBe(false);
 			expect(findActivePlan(f.cwd, f.sessionManager.getSessionId())?.file.metadata.status).toBe("planning");
+			expect(path.basename(findActivePlan(f.cwd, f.sessionManager.getSessionId())!.file.path)).toMatch(/^预压计划-/);
 			const pending = session.prompt("中断测试"); await f.abortStarted; await session.abort(); await pending;
 			await session.prompt("中断后继续");
 			await session.setModel(f.runtime.getModel("plan-test", "manual")!);
@@ -224,7 +252,7 @@ describe("真实 AgentSession 缓存与恢复回归", () => {
 			await eventually(() => findActivePlan(f.cwd, f.sessionManager.getSessionId()) === undefined && fs.existsSync(path.join(f.cwd, "implementation.txt")));
 			await session.waitForIdle(); await session.prompt("普通任务");
 			expect(fs.readFileSync(path.join(f.cwd, "implementation.txt"), "utf8")).toBe("已实施");
-			expect(f.compactCount()).toBe(1);
+			expect(f.compactCount()).toBe(2);
 			expect(session.model?.id).toBe("implementer"); expect(session.getActiveToolNames()).toEqual(tools);
 			const phaseEntries = (phase: string) => f.sessionManager.getEntries().filter((entry) => entry.type === "custom_message" && entry.customType === "taropi-plan-phase" && entry.display === true && JSON.stringify(entry.content).includes(phase));
 			expect(phaseEntries("当前阶段：planning")).toHaveLength(1);
@@ -235,11 +263,10 @@ describe("真实 AgentSession 缓存与恢复回归", () => {
 			const changes = f.sessionManager.getEntries().filter((entry) => entry.type === "model_change" && entry.modelId === "implementer");
 			expect(changes).toHaveLength(1);
 			for (const request of f.requests) expect(request.messages.filter((message) => message.role === "system")).toHaveLength(1);
-			expect(f.titleRequests).toHaveLength(1);
-			expect(f.titleRequests[0]).toMatchObject({ model: "planner" });
-			expect(f.titleRequests[0]!.messages).toHaveLength(2);
-			expect(f.titleRequests[0]!.messages[1]).toMatchObject({ role: "user", content: [{ type: "text", text: expect.stringContaining("当前 /plan 参数：\n修复缓存") }] });
-			expect(JSON.stringify(f.titleRequests[0]!.messages[1])).toContain("已有对话");
+			expect(f.titleRequests).toHaveLength(0);
+			expect(f.compactInstructions[0]).toContain("计划标题：");
+			expect(f.compactInstructions[0]).toContain("修复缓存");
+			expect(f.sessionManager.getBranch().find((entry) => entry.type === "compaction")).toMatchObject({ summary: expect.stringContaining("计划标题：预压计划") });
 			expect(JSON.stringify(session.messages)).not.toContain("为任务生成简短文件名标题");
 			expect(JSON.stringify(session.messages)).not.toContain('"text":"缓存计划"');
 			expect(f.sessionManager.getEntries().filter((entry) => entry.type === "custom" || entry.type === "context_edit")).toEqual([]);
@@ -332,6 +359,90 @@ describe("真实 AgentSession 缓存与恢复回归", () => {
 			expect(f.compactCount()).toBe(1);
 			expect(f.sessionManager.getEntries().filter((entry) => entry.type === "custom_message" && entry.display === true && JSON.stringify(entry.content).includes("当前阶段：implementing"))).toHaveLength(1);
 			expect(f.sessionManager.getEntries().filter((entry) => entry.type === "message" && entry.message.role === "user" && JSON.stringify(entry.message.content).includes("当前阶段"))).toEqual([]);
+			expect(f.prefixErrors).toEqual([]); expect(f.errors).toEqual([]);
+		} finally { session.dispose(); }
+	}, 15000);
+	it("讨论后 /plan 先由当前模型压缩并提取标题，压缩完成再切规划模型", async () => {
+		const f = await fixture(); const manual = f.runtime.getModel("plan-test", "manual")!;
+		const session = await f.open(manual);
+		try {
+			await session.prompt("先讨论计划方案");
+			expect(f.compactCount()).toBe(0);
+			await session.prompt("/plan 整理讨论"); await session.waitForIdle();
+			expect(f.compactCount()).toBe(1);
+			expect(f.compactModels).toEqual(["manual"]);
+			expect(f.compactInstructions[0]).toContain("整理讨论");
+			expect(f.compactInstructions[0]).toContain("计划标题：");
+			expect(f.titleRequests).toHaveLength(0);
+			expect(session.model?.id).toBe("planner");
+			const active = findActivePlan(f.cwd, f.sessionManager.getSessionId());
+			expect(active?.file.metadata).toMatchObject({ status: "planning", task: "整理讨论" });
+			expect(path.basename(active!.file.path)).toMatch(/^预压计划-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}\.md$/);
+			const entries = f.sessionManager.getBranch();
+			const compactIndex = entries.findIndex((entry) => entry.type === "compaction");
+			const modelIndex = entries.findIndex((entry) => entry.type === "model_change" && entry.modelId === "planner");
+			const phaseIndex = entries.findIndex((entry) => entry.type === "custom_message" && entry.customType === "taropi-plan-phase" && JSON.stringify(entry.content).includes("当前阶段：planning"));
+			expect(compactIndex).toBeGreaterThanOrEqual(0);
+			expect(modelIndex).toBeGreaterThan(compactIndex);
+			expect(phaseIndex).toBeGreaterThan(modelIndex);
+			expect(JSON.stringify(session.messages)).toContain("计划标题：预压计划");
+			expect(f.prefixErrors).toEqual([]); expect(f.errors).toEqual([]);
+		} finally { session.dispose(); }
+	}, 15000);
+	it("新会话直接 /plan 跳过前置压缩并回退独立标题", async () => {
+		const f = await fixture(); const session = await f.open(f.runtime.getModel("plan-test", "manual")!);
+		try {
+			await session.prompt("/plan 新会话任务"); await session.waitForIdle();
+			expect(f.compactCount()).toBe(0);
+			expect(f.titleRequests).toHaveLength(1);
+			expect(f.titleRequests[0]).toMatchObject({ model: "planner" });
+			expect(session.model?.id).toBe("planner");
+			expect(findActivePlan(f.cwd, f.sessionManager.getSessionId())?.file.metadata.status).toBe("planning");
+			expect(f.notifications.join("\n")).not.toContain("前置压缩");
+			expect(f.prefixErrors).toEqual([]); expect(f.errors).toEqual([]);
+		} finally { session.dispose(); }
+	}, 15000);
+	it("前置压缩摘要缺少标题时告警并回退独立标题", async () => {
+		const f = await fixture(false, false, { prePlanSummary: "已压缩但没有标题" });
+		const session = await f.open(f.runtime.getModel("plan-test", "manual")!);
+		try {
+			await session.prompt("讨论背景");
+			await session.prompt("/plan 回退计划"); await session.waitForIdle();
+			expect(f.compactCount()).toBe(1);
+			expect(f.titleRequests).toHaveLength(1);
+			expect(f.notifications.join("\n")).toContain("压缩摘要未包含有效计划标题");
+			expect(findActivePlan(f.cwd, f.sessionManager.getSessionId())?.file.metadata.status).toBe("planning");
+			expect(session.model?.id).toBe("planner");
+			expect(f.prefixErrors).toEqual([]); expect(f.errors).toEqual([]);
+		} finally { session.dispose(); }
+	}, 15000);
+	it("前置压缩取消保持 idle，不建文件也不切模型", async () => {
+		const f = await fixture(true);
+		const session = await f.open(f.runtime.getModel("plan-test", "manual")!);
+		try {
+			await session.prompt("讨论取消");
+			await session.prompt("/plan 取消前置压缩"); await session.waitForIdle();
+			expect(f.compactCount()).toBe(1);
+			expect(findActivePlan(f.cwd, f.sessionManager.getSessionId())).toBeUndefined();
+			expect(fs.existsSync(path.join(f.cwd, ".pi", "taropi", "plans"))).toBe(false);
+			expect(session.model?.id).toBe("manual");
+			expect(f.titleRequests).toHaveLength(0);
+			expect(f.notifications.join("\n")).toContain("计划创建已取消");
+			expect(f.prefixErrors).toEqual([]); expect(f.errors).toEqual([]);
+		} finally { session.dispose(); }
+	}, 15000);
+	it("前置压缩失败中止进入 plan，保持 idle 且不切模型", async () => {
+		const f = await fixture(false, false, { failPrePlanCompaction: true });
+		const session = await f.open(f.runtime.getModel("plan-test", "manual")!);
+		try {
+			await session.prompt("讨论失败");
+			await session.prompt("/plan 失败前置压缩"); await session.waitForIdle();
+			expect(f.compactCount()).toBe(1);
+			expect(findActivePlan(f.cwd, f.sessionManager.getSessionId())).toBeUndefined();
+			expect(fs.existsSync(path.join(f.cwd, ".pi", "taropi", "plans"))).toBe(false);
+			expect(session.model?.id).toBe("manual");
+			expect(f.titleRequests).toHaveLength(0);
+			expect(f.notifications.join("\n")).toContain("前置压缩失败");
 			expect(f.prefixErrors).toEqual([]); expect(f.errors).toEqual([]);
 		} finally { session.dispose(); }
 	}, 15000);

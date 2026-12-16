@@ -10,7 +10,13 @@ export { safeFileNamePart } from "../title/file-name.ts";
 const PLAN_DIRECTORY = [".pi", "taropi", "plans"] as const;
 const SCHEMA = 1;
 const STATUSES: PlanStatus[] = ["planning", "implementing", "completed", "exited"];
-const PLAN_TITLE_PATTERN = /^[\t ]*(?:\*{1,2})?(?:计划标题|标题)(?:\*{1,2})?[\t ]*[：:][\t ]*([^\r\n]+?)[\t ]*\r?$/m;
+const PLAN_TITLE_PATTERN = /^[\t ]*(?:\*{1,2})?(?:计划标题|标题)(?:\*{1,2})?[\t ]*[：:][\t ]*(?:\*{1,2})?[\t ]*([^\r\n]+?)[\t ]*(?:\*{1,2})?[\t ]*\r?$/m;
+
+// extractExplicitPlanTitle 从计划或压缩摘要提取明确的计划标题段并清理为空或短标题。
+export function extractExplicitPlanTitle(text: string): string | undefined {
+	const raw = text.match(PLAN_TITLE_PATTERN)?.[1];
+	return raw === undefined ? undefined : safeFileNamePart(raw, "") || undefined;
+}
 
 // createPlanFile 分配初始路径和元数据，短标题不替代原始任务。
 export function createPlanFile(cwd: string, sessionId: string, task: string, date = new Date(), title = task): PlanFile {
@@ -39,7 +45,7 @@ export function publishPlanFile(file: PlanFile): "created" | "exists" | "failed"
 // renamePlanFile 计划中按明确标题和创建时间排他改名，失败保留原路径且不覆盖目标。
 export function renamePlanFile(cwd: string, file: PlanFile, planText: string): "renamed" | "unchanged" | "exists" | "failed" {
 	if (file.metadata.status !== "planning") return "unchanged";
-	const title = safeFileNamePart(planText.match(PLAN_TITLE_PATTERN)?.[1] ?? "", "");
+	const title = extractExplicitPlanTitle(planText);
 	if (!title) return "unchanged";
 	const date = new Date(file.metadata.createdAt);
 	if (!Number.isFinite(date.getTime())) return "failed";

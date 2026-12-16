@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, InputEvent, InputEventResult } from "@earendil-works/pi-coding-agent";
 import { sendCommandPrompt, type CommandPromptDetails } from "../command-prompt/index.ts";
+import { canCompactForPlan, runPrePlanCompact } from "./compact.ts";
 import { loadPlanConfig } from "./config.ts";
 import { createPlanFile, findActivePlan, hasPlanSteps, publishPlanFile, renamePlanFile, savePlanFile } from "./file.ts";
 import { phaseMessage } from "./prompts.ts";
@@ -20,6 +21,8 @@ export class PlanWorkflow {
 	private launchCancelled = false;
 	private launching = false;
 	private entering: AbortController | undefined;
+	private enteringCompacting = false;
+	private enteringCompactCancelled = false;
 
 	constructor(private readonly pi: ExtensionAPI, private readonly render: () => void) {}
 
@@ -50,6 +53,8 @@ export class PlanWorkflow {
 		this.generation++;
 		this.entering?.abort();
 		this.entering = undefined;
+		this.enteringCompacting = false;
+		this.enteringCompactCancelled = false;
 		this.autoLaunch = false;
 		this.launching = false;
 	}
@@ -66,9 +71,32 @@ export class PlanWorkflow {
 			await ctx.waitForIdle();
 			if (generation !== this.generation || controller.signal.aborted) return;
 			this.config = loadPlanConfig();
-			const title = await generatePlanTitle(task.trim(), ctx, this.config.planning.model, controller.signal);
-			if (generation !== this.generation || controller.signal.aborted) return;
-			if (!title) { ctx.ui.notify("计划创建已取消，仍为非 plan 状态", "info"); return; }
+			let title: string | undefined;
+			if (this.shouldCompactForPlan(ctx)) {
+				this.enteringCompacting = true;
+				this.enteringCompactCancelled = false;
+				let outcome: Awaited<ReturnType<typeof runPrePlanCompact>>;
+				try {
+					outcome = await runPrePlanCompact(ctx, task.trim(), controller.signal, () => this.enteringCompactCancelled);
+				} finally {
+					this.enteringCompacting = false;
+				}
+				if (generation !== this.generation || controller.signal.aborted) return;
+				if (outcome.status === "cancelled") { ctx.ui.notify("计划创建已取消，仍为非 plan 状态", "info"); return; }
+				if (outcome.status === "failed") {
+					ctx.ui.notify(`前置压缩失败，未进入 plan：${outcome.message}`, "warning");
+					return;
+				}
+				if (outcome.status === "compacted") {
+					title = outcome.title;
+					if (!title) ctx.ui.notify("压缩摘要未包含有效计划标题，回退独立标题概括", "warning");
+				}
+			}
+			if (!title) {
+				title = await generatePlanTitle(task.trim(), ctx, this.config.planning.model, controller.signal);
+				if (generation !== this.generation || controller.signal.aborted) return;
+				if (!title) { ctx.ui.notify("计划创建已取消，仍为非 plan 状态", "info"); return; }
+			}
 			const file = createPlanFile(ctx.cwd, ctx.sessionManager.getSessionId(), task.trim(), new Date(), title);
 			const published = publishPlanFile(file);
 			if (published !== "created") {
@@ -85,7 +113,11 @@ export class PlanWorkflow {
 		} catch (error) {
 			if (generation === this.generation && !controller.signal.aborted) ctx.ui.notify(`计划创建未完成：${String(error)}`, "warning");
 		} finally {
-			if (this.entering === controller) this.entering = undefined;
+			if (this.entering === controller) {
+				this.entering = undefined;
+				this.enteringCompacting = false;
+				this.enteringCompactCancelled = false;
+			}
 		}
 	}
 
@@ -142,14 +174,20 @@ export class PlanWorkflow {
 		});
 	}
 
-	// compactFailed 记录用户取消压缩，避免取消后仍自动执行。
+	// compactFailed 记录用户取消压缩，避免取消后仍自动执行或进入计划。
 	compactFailed(aborted: boolean): void {
-		if (this.launching && aborted) this.launchCancelled = true;
+		if (!aborted) return;
+		if (this.launching) this.launchCancelled = true;
+		if (this.enteringCompacting) this.enteringCompactCancelled = true;
 	}
 
 	// input 仅在待启动检查点补发一次实施提示；普通输入不改写或追加规则。
 	async input(event: InputEvent, ctx: ExtensionContext): Promise<InputEventResult | undefined> {
-		if (this.entering && event.source !== "extension") this.invalidate();
+		if (this.entering && event.source !== "extension") {
+			const wasCompacting = this.enteringCompacting;
+			this.invalidate();
+			if (wasCompacting) ctx.abort();
+		}
 		if (!this.state.pendingLaunch) return undefined;
 		if (event.source === "extension") return undefined;
 		// 新输入接管恢复，旧压缩或切换回调不得再次发送实施提示。
@@ -207,6 +245,16 @@ export class PlanWorkflow {
 		this.state.pendingLaunch = false;
 		this.save(ctx);
 		this.sendPhase(phaseMessage(this.state, this.config), { status: LAUNCH_STATUS }, { deliverAs: "followUp", triggerTurn: true });
+	}
+
+	private shouldCompactForPlan(ctx: ExtensionCommandContext): boolean {
+		try {
+			const branch = typeof ctx.sessionManager.getBranch === "function" ? ctx.sessionManager.getBranch() : [];
+			const settings = typeof this.pi.getSettings === "function" ? this.pi.getSettings() : undefined;
+			return canCompactForPlan(branch, settings, ctx.model);
+		} catch {
+			return false;
+		}
 	}
 
 	// sendPhase 把阶段规则写成模型可见消息，界面由渲染器只显示原始输入或一行状态。

@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createEventBus, type CompactOptions, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type InputEvent } from "@earendil-works/pi-coding-agent";
+import { createEventBus, type CompactOptions, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type InputEvent, type SessionEntry, type SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as configModule from "./config.ts";
 import * as fileModule from "./file.ts";
@@ -27,17 +27,41 @@ afterEach(() => {
 	for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
 
-function setup() {
+interface SetupOptions {
+	branch?: SessionEntry[];
+	settings?: { compaction?: { enabled?: boolean; keepRecentTokens?: number } };
+}
+
+function testTurnEntries(turns: [string, string][]): SessionEntry[] {
+	const entries: SessionEntry[] = [];
+	let parentId: string | null = null;
+	let sequence = 0;
+	turns.forEach(([userText, assistantText]) => {
+		const time = 1_700_000_000_000 + sequence++;
+		const user = { type: "message", id: `user-${sequence}`, parentId, timestamp: new Date(time).toISOString(),
+			message: { role: "user", content: [{ type: "text", text: userText }], timestamp: time } } as SessionMessageEntry;
+		entries.push(user); parentId = user.id;
+		const assistant = { type: "message", id: `assistant-${sequence}`, parentId, timestamp: new Date(time + 1).toISOString(),
+			message: { role: "assistant", api: "anthropic-messages", provider: "test", model: "m", stopReason: "stop", timestamp: time + 1,
+				content: [{ type: "text", text: assistantText }],
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } } as SessionMessageEntry;
+		entries.push(assistant); parentId = assistant.id;
+	});
+	return entries;
+}
+
+function setup(options: SetupOptions = {}) {
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "plan-workflow-")); directories.push(cwd);
 	const api = { sendUserMessage: vi.fn(), sendMessage: vi.fn(), setModel: vi.fn(), setActiveTools: vi.fn(), appendEntry: vi.fn(),
-		registerTool: vi.fn(), registerCommand: vi.fn(), registerMessageRenderer: vi.fn(), on: vi.fn(), events: createEventBus() };
+		registerTool: vi.fn(), registerCommand: vi.fn(), registerMessageRenderer: vi.fn(), on: vi.fn(), events: createEventBus(),
+		getSettings: vi.fn(() => options.settings as ReturnType<ExtensionAPI["getSettings"]>) };
 	const pi = api as unknown as ExtensionAPI;
 	const notify = vi.fn();
 	const select = vi.fn<ExtensionContext["ui"]["select"]>(async () => "开始实施");
 	const input = vi.fn(async () => "补充边界" as string | undefined);
 	const compact = vi.fn<(options?: CompactOptions) => void>();
 	const ctx = { cwd, mode: "rpc", hasUI: true, ui: { notify, select, input }, abort: vi.fn(),
-		sessionManager: { getSessionId: () => "session-a", getHeader: () => null }, compact, waitForIdle: vi.fn(async () => undefined),
+		sessionManager: { getSessionId: () => "session-a", getHeader: () => null, getBranch: () => options.branch ?? [] }, compact, waitForIdle: vi.fn(async () => undefined),
 		isIdle: () => true, hasPendingMessages: () => false,
 	} as unknown as ExtensionCommandContext;
 	const workflow = new PlanWorkflow(pi, vi.fn());
@@ -400,5 +424,71 @@ describe("Plan 注册与三态流转", () => {
 		await workflow.dispatch({ action: "exit" }, ctx);
 		expect(notify.mock.calls.some(([message]) => String(message).includes("未能持久化"))).toBe(true);
 		expect(workflow.state.phase).toBe("idle");
+	});
+	it("短对话静默跳过前置压缩，仍用独立标题请求", async () => {
+		const f = setup({ branch: testTurnEntries([["短讨论", "短回答"], ["补充", "好的"]]) });
+		await f.workflow.enter("短任务", f.ctx);
+		expect(f.compact).not.toHaveBeenCalled();
+		expect(generatePlanTitle).toHaveBeenCalledTimes(1);
+		expect(f.workflow.state.phase).toBe("planning");
+	});
+	it("前置压缩成功提取标题，跳过独立标题并在压缩后才切规划模型", async () => {
+		const f = setup({ branch: testTurnEntries([["旧讨论", "旧回答"], ["最近计划讨论", "最近回答"]]), settings: { compaction: { keepRecentTokens: 1 } } });
+		const pending = f.workflow.enter("整理计划", f.ctx); await drain();
+		expect(f.compact).toHaveBeenCalledTimes(1);
+		const options = f.compact.mock.calls[0]?.[0];
+		expect(options?.customInstructions).toContain("整理计划");
+		expect(options?.customInstructions).toContain("计划标题：");
+		expect(generatePlanTitle).not.toHaveBeenCalled();
+		expect(switchPlanModel).not.toHaveBeenCalled();
+		expect(f.api.sendMessage).not.toHaveBeenCalled();
+		options?.onComplete?.({ summary: "计划标题：压缩标题\n保留讨论", firstKeptEntryId: "entry", tokensBefore: 10 }); await pending;
+		expect(f.workflow.state.phase).toBe("planning");
+		expect(path.basename(f.workflow.state.planFile!.path)).toMatch(/^压缩标题-/);
+		expect(generatePlanTitle).not.toHaveBeenCalled();
+		expect(vi.mocked(switchPlanModel).mock.calls.map((call) => call[2])).toEqual(["Au"]);
+		expect(f.api.sendMessage).toHaveBeenCalledTimes(1);
+	});
+	it("前置压缩摘要缺少标题时告警并回退独立标题概括", async () => {
+		const f = setup({ branch: testTurnEntries([["旧讨论", "旧回答"], ["最近计划讨论", "最近回答"]]), settings: { compaction: { keepRecentTokens: 1 } } });
+		const pending = f.workflow.enter("回退任务", f.ctx); await drain();
+		f.compact.mock.calls[0]?.[0]?.onComplete?.({ summary: "没有标题的摘要", firstKeptEntryId: "entry", tokensBefore: 10 }); await pending;
+		expect(f.notify).toHaveBeenCalledWith("压缩摘要未包含有效计划标题，回退独立标题概括", "warning");
+		expect(generatePlanTitle).toHaveBeenCalledTimes(1);
+		expect(f.workflow.state.phase).toBe("planning");
+		expect(path.basename(f.workflow.state.planFile!.path)).toMatch(/^回退任务-/);
+	});
+	it("前置压缩取消或报错均中止进入 plan，保持 idle", async () => {
+		for (const mode of ["cancelled", "failed"] as const) {
+			const f = setup({ branch: testTurnEntries([["旧讨论", "旧回答"], ["最近计划讨论", "最近回答"]]), settings: { compaction: { keepRecentTokens: 1 } } });
+			const pending = f.workflow.enter("中止任务", f.ctx); await drain();
+			if (mode === "cancelled") f.workflow.compactFailed(true);
+			f.compact.mock.calls[0]?.[0]?.onError?.(new Error(mode === "cancelled" ? "Compaction cancelled" : "provider 不可用")); await pending;
+			expect(f.workflow.state.phase).toBe("idle");
+			expect(findActivePlan(f.cwd, "session-a")).toBeUndefined();
+			expect(switchPlanModel).not.toHaveBeenCalled();
+			expect(f.api.sendMessage).not.toHaveBeenCalled();
+			if (mode === "cancelled") expect(f.notify).toHaveBeenCalledWith("计划创建已取消，仍为非 plan 状态", "info");
+			else expect(f.notify).toHaveBeenCalledWith("前置压缩失败，未进入 plan：provider 不可用", "warning");
+		}
+	});
+	it("前置压缩期间新输入或会话切换使结果失效，迟到回调不创建文件也不切模型", async () => {
+		for (const mode of ["input", "restore"] as const) {
+			const f = setup({ branch: testTurnEntries([["旧讨论", "旧回答"], ["最近计划讨论", "最近回答"]]), settings: { compaction: { keepRecentTokens: 1 } } });
+			const pending = f.workflow.enter("过期任务", f.ctx); await drain();
+			if (mode === "input") await f.workflow.input(userInput("先处理别的"), f.ctx);
+			else {
+				const next = { ...f.ctx, sessionManager: { ...f.ctx.sessionManager, getSessionId: () => "session-b" } } as unknown as ExtensionCommandContext;
+				f.workflow.restore(next);
+			}
+			f.compact.mock.calls[0]?.[0]?.onComplete?.({ summary: "计划标题：过期标题\n摘要", firstKeptEntryId: "entry", tokensBefore: 10 });
+			await pending;
+			expect(f.workflow.state.phase).toBe("idle");
+			expect(findActivePlan(f.cwd, "session-a")).toBeUndefined();
+			expect(findActivePlan(f.cwd, "session-b")).toBeUndefined();
+			expect(switchPlanModel).not.toHaveBeenCalled();
+			expect(f.api.sendMessage).not.toHaveBeenCalled();
+			expect(f.ctx.abort).toHaveBeenCalledTimes(mode === "input" ? 1 : 0);
+		}
 	});
 });
