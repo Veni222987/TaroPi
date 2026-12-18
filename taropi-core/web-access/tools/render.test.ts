@@ -1,5 +1,5 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, type Component } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFetchContentTool } from "./fetch-content.ts";
 import { createGetSearchContentTool } from "./get-search-content.ts";
@@ -51,7 +51,7 @@ function context(overrides: Record<string, unknown> = {}) {
 	} as any;
 }
 
-function visible(component: { render: (width: number) => string[] }, width = 120): string[] {
+function visible(component: Component, width = 120): string[] {
 	return component.render(width).map((line) => stripTerminalSequences(line));
 }
 

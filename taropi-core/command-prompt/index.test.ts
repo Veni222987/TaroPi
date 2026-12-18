@@ -27,7 +27,7 @@ function message(details: unknown, content = "隐藏的提示词正文") {
 	return { role: "custom" as const, customType: "taropi-test", content, display: true, details, timestamp: 1 } as Parameters<MessageRenderer<{ input?: string; status?: string }>>[0];
 }
 
-function renderedText(component: { render(width: number): string[] }, width = 160): string {
+function renderedText(component: { render(width: number): readonly string[] }, width = 160): string {
 	return component.render(width).join("\n");
 }
 

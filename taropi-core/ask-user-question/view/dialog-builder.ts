@@ -37,7 +37,7 @@ const OVERFLOW_UP = "↑";
 const OVERFLOW_DOWN = "↓";
 const OVERFLOW_BOTH = "↕";
 
-function renderChromeOnly(topLines: string[], bottomLines: string[], termRows: number): string[] {
+function renderChromeOnly(topLines: readonly string[], bottomLines: readonly string[], termRows: number): string[] {
 	const chromeOnly = [...topLines, ...bottomLines];
 	return chromeOnly.length > termRows ? chromeOnly.slice(0, termRows) : chromeOnly;
 }
@@ -177,7 +177,7 @@ export class DialogView implements StatefulView<DialogProps> {
 		strategy: TabContentStrategy,
 		headingRowCache: Component[],
 		width: number,
-	): { topLines: string[]; headingLines: number; middleLines: string[]; bottomLines: string[] } {
+	): { topLines: readonly string[]; headingLines: number; middleLines: string[]; bottomLines: readonly string[] } {
 		const { theme, isMulti, tabBar } = this.config;
 		const state = this.liveProps.state;
 		const border = () => new DynamicBorder((s) => theme.fg("accent", s));

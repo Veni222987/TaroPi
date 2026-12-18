@@ -262,7 +262,12 @@ describe("真实 AgentSession 缓存与恢复回归", () => {
 			expect(f.sessionManager.getEntries().filter((entry) => entry.type === "message" && entry.message.role === "user" && JSON.stringify(entry.message.content).includes("当前阶段"))).toEqual([]);
 			const changes = f.sessionManager.getEntries().filter((entry) => entry.type === "model_change" && entry.modelId === "implementer");
 			expect(changes).toHaveLength(1);
-			for (const request of f.requests) expect(request.messages.filter((message) => message.role === "system")).toHaveLength(1);
+			for (const request of f.requests) {
+				const system = request.messages.filter((message) => message.role === "system");
+				expect(system.filter((message) => message.sections?.preamble !== undefined)).toHaveLength(1);
+				// Pi 1.10 切换模型时会追加 model 段差量，不重写已有的系统提示词。
+				expect(system.findLast((message) => message.sections?.model)?.sections?.model).toContain(`model ${request.model} (provider: plan-test)`);
+			}
 			expect(f.titleRequests).toHaveLength(0);
 			expect(f.compactInstructions[0]).toContain("计划标题：");
 			expect(f.compactInstructions[0]).toContain("修复缓存");

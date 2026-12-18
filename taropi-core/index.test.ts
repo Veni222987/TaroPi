@@ -6,6 +6,7 @@ import registerCompactTools from "pi-compact-tools/extensions/compact-tools.ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { registerAsk } from "./ask/index.ts";
 import { registerAutoCompact } from "./auto-compact/index.ts";
+import { registerFastResume } from "./fast-resume/index.ts";
 import registerTaroPi from "./index.ts";
 
 const isolation = vi.hoisted(() => ({ agentDir: "" }));
@@ -23,6 +24,7 @@ vi.mock("./hud-adapt.ts", () => ({ registerHudFeature: vi.fn() }));
 vi.mock("./model-alias/index.js", () => ({ register: vi.fn() }));
 vi.mock("./preamble/index.ts", () => ({ register: vi.fn() }));
 vi.mock("./auto-compact/index.ts", () => ({ registerAutoCompact: vi.fn() }));
+vi.mock("./fast-resume/index.ts", () => ({ registerFastResume: vi.fn() }));
 vi.mock("pi-compact-tools/extensions/compact-tools.ts", async (original) => {
 	const extension = await original<typeof import("pi-compact-tools/extensions/compact-tools.ts")>();
 	return { ...extension, default: vi.fn(extension.default) };
@@ -37,14 +39,17 @@ describe("core 收编 compact-tools", () => {
 	it("实际调用上游工厂一次，不修改工具、上下文或配置", () => {
 		isolation.agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "core-compact-tools-"));
 		const api = {
-			on: vi.fn(), registerMarkdownTransformer: vi.fn(),
-			registerTool: vi.fn(), setActiveTools: vi.fn(), setModel: vi.fn(), setThinkingLevel: vi.fn(), appendEntry: vi.fn(), sendMessage: vi.fn(), sendUserMessage: vi.fn(),
+			on: vi.fn(), registerCommand: vi.fn(), registerShortcut: vi.fn(),
+			registerMarkdownTransformer: vi.fn(), registerToolRenderer: vi.fn(), registerTool: vi.fn(),
+			setActiveTools: vi.fn(), setModel: vi.fn(), setThinkingLevel: vi.fn(), appendEntry: vi.fn(), sendMessage: vi.fn(), sendUserMessage: vi.fn(),
 		};
 		registerTaroPi(api as unknown as ExtensionAPI);
 		expect(registerCompactTools).toHaveBeenCalledExactlyOnceWith(api);
 		expect(registerAutoCompact).toHaveBeenCalledExactlyOnceWith(api);
 		expect(registerAsk).toHaveBeenCalledExactlyOnceWith(api);
-		for (const method of [api.setActiveTools, api.setModel, api.setThinkingLevel, api.appendEntry, api.sendMessage, api.sendUserMessage]) expect(method).not.toHaveBeenCalled();
+		expect(registerFastResume).toHaveBeenCalledExactlyOnceWith(api);
+		expect(api.registerToolRenderer).toHaveBeenCalledTimes(1);
+		for (const method of [api.registerTool, api.setActiveTools, api.setModel, api.setThinkingLevel, api.appendEntry, api.sendMessage, api.sendUserMessage]) expect(method).not.toHaveBeenCalled();
 		expect(fs.readdirSync(isolation.agentDir)).toEqual([]);
 		for (const [event, handler] of api.on.mock.calls) if (event === "session_shutdown") handler({ reason: "exit" });
 	});

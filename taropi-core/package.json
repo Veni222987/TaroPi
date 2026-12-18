@@ -1,6 +1,6 @@
 {
   "name": "taropi-core",
-  "version": "0.1.51",
+  "version": "0.1.52",
   "description": "TaroPi 基础扩展: 子Agent、主动提问、web_access等。",
   "keywords": [
     "pi-package"
@@ -23,7 +23,7 @@
   "dependencies": {
     "@mozilla/readability": "^0.6.0",
     "linkedom": "^0.16.11",
-    "pi-compact-tools": "^0.8.1",
+    "pi-compact-tools": "^0.18.0",
     "taropi-hud": "*",
     "turndown": "^7.2.4",
     "undici": "^8.10.2",

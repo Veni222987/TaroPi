@@ -277,9 +277,9 @@ class SnapshotComponent implements Component {
 
 class CachedContainer extends Container {
   private cachedWidth?: number;
-  private cachedLines?: string[];
+  private cachedLines?: readonly string[];
 
-  override render(width: number): string[] {
+  override render(width: number): readonly string[] {
     if (this.cachedWidth === width && this.cachedLines) return this.cachedLines;
     this.cachedWidth = width;
     this.cachedLines = super.render(width);

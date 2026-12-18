@@ -15,6 +15,7 @@ TaroPi 整合包，一个入口加载所有核心能力。
 | 📋 Plan Workflow | `/plan 任务描述` — 会话级三态（idle / planning / implementing）：只读调研 → 工具内真实用户确认 → 实施；状态与正文保存在同一个 Markdown frontmatter，支持中断、恢复、自然语言退出与手动切模型 |
 | 🎛️ 工具行渲染 | 内置 `pi-compact-tools`，`/compact-tools` 切换 Compact / Claude / Codex / 原生样式，`/silent` 或 `Ctrl+'` 切换静默显示；只改界面，不改工具执行或模型上下文 |
 | 📦 会话归档 | `/archive` — 可带自定义标题，如 `/archive 排查xx问题`；旧内容另存为可搜索恢复的新 id 会话，当前 id、路径和名称保留，上下文清空；活动 plan 自动终止，详见 [归档说明](archive/README.md) |
+| ⚡ 快速恢复 | `/fast-resume` / `Ctrl+R` — 打开当前项目会话树，`Tab` 切全部项目，`Enter` 恢复；搜标题、项目路径和会话 ID，搜正文仍用 `/resume`。只在打开或切换范围时更新索引 |
 | 🥈 模型别名 | `/model-alias` — 管理 Au / Ag / Cu 三档绑定；Ag 与全局默认模型双向联动，启动或恢复时不对齐，不切换当前会话模型 |
 | 🗜 自动压缩 | `/auto-compact` — 按 every / idle / cron 策略定时压缩，压缩请求交给铜牌模型；`/auto-compact-cron` 查看或移除离线扫描任务，会话关闭后仍能到点压缩 |
 | 🔒 权限管控 | 敏感文件保护、cwd 外写入二次确认、禁止 `rm` 命令 |
@@ -42,6 +43,12 @@ make test
 ```
 
 ## 配置
+
+### 快速恢复（fast-resume）
+
+Pi 1.10 默认把 `Ctrl+R` 用于原生选择器的重命名。将 `~/.pi/agent/keybindings.json` 的 `"app.session.rename"` 设为 `[]`，再重启或 `/reload`，可消除冲突提示。当前会话仍可用 `/name` 改名。
+
+快速选择器只读会话记录，把派生索引保存在 Pi 配置目录下的 `taropi/fast-resume/index.json`，不在聊天期间监听或刷新。索引缺失或损坏会按需重建。
 
 ### 全局角色文本（PREAMBLE.md）
 
@@ -133,6 +140,8 @@ You are an expert coding assistant operating inside pi, a coding agent harness. 
 ### 工具行渲染（pi-compact-tools）
 
 core 入口直接注册 npm 依赖 `pi-compact-tools`，无需再单独安装其 Pi 扩展。默认 Compact 样式；`/compact-tools claude`、`/compact-tools codex` 或 `/compact-tools off` 可即时切换，`/compact-tools status` 查看生效设置。`/silent` 或 `Ctrl+'` 只隐藏显示，原记录和模型上下文不变；静默时也会隐藏部分错误／状态通知，需要排查时用 `/silent off`。
+
+用 `pi --tools +codemode` 启用 Pi 内置的 `codemode` 后，脚本完成时会在三种样式下显示子调用计数（如 `read 3 · bash 1`），不改脚本执行和输出。
 
 沿用上游配置：全局 `~/.pi/agent/compact-tools.json`（遵循 `PI_CODING_AGENT_DIR`）和可信项目 `.pi/compact-tools.json`，不创建 TaroPi 专用配置、不自动切主题。若想保留某个工具原有渲染，可配置 `custom_tools.exclude`。这里只整合扩展，未额外暴露上游 `github-dark-pro` 主题资源。
 

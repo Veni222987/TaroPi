@@ -12,6 +12,7 @@ import { registerHudFeature } from "./hud-adapt.ts";
 import { register as registerModelAlias } from "./model-alias/index.js";
 import { register as registerPreamble } from "./preamble/index.ts";
 import { registerAutoCompact } from "./auto-compact/index.ts";
+import { registerFastResume } from "./fast-resume/index.ts";
 
 // registerTaroPi 注册 TaroPi 核心扩展。
 export default function registerTaroPi(pi: ExtensionAPI): void {
@@ -23,6 +24,7 @@ export default function registerTaroPi(pi: ExtensionAPI): void {
   registerAsk(pi);
   registerPlan(pi);
   registerArchive(pi);
+  registerFastResume(pi);
   registerPermissions(pi);
   registerWebAccess(pi);
   registerModelAlias(pi);
