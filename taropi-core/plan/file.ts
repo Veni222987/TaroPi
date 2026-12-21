@@ -19,11 +19,11 @@ export function extractExplicitPlanTitle(text: string): string | undefined {
 }
 
 // createPlanFile 分配初始路径和元数据，短标题不替代原始任务。
-export function createPlanFile(cwd: string, sessionId: string, task: string, date = new Date(), title = task): PlanFile {
+export function createPlanFile(cwd: string, sessionId: string, task: string, date = new Date(), title = task, skill?: string): PlanFile {
 	return {
 		path: planFilePath(cwd, title, date),
 		metadata: { schema: SCHEMA, sessionId, status: "planning", task, adjustmentRounds: 0, pendingLaunch: false,
-			createdAt: date.toISOString(), updatedAt: date.toISOString() },
+			createdAt: date.toISOString(), updatedAt: date.toISOString(), ...skillMetadata(skill) },
 	};
 }
 
@@ -75,7 +75,7 @@ export function savePlanFile(state: WorkflowState, status: PlanStatus, result?: 
 	const file = state.planFile;
 	if (!file) return false;
 	const metadata: PlanMetadata = { ...file.metadata, status, task: state.task,
-		adjustmentRounds: state.adjustmentRounds, pendingLaunch: state.pendingLaunch, updatedAt: new Date().toISOString() };
+		adjustmentRounds: state.adjustmentRounds, pendingLaunch: state.pendingLaunch, updatedAt: new Date().toISOString(), skill: state.skill };
 	const temporaryPath = `${file.path}.${randomUUID()}.tmp`;
 	try {
 		fs.mkdirSync(path.dirname(file.path), { recursive: true });
@@ -127,7 +127,7 @@ export function findActivePlan(cwd: string, sessionId: string): PlanDocument | u
 
 // renderPlanFile 把机器元数据与可读计划正文写入同一 Markdown。
 export function renderPlanFile(metadata: PlanMetadata, planText: string, result?: string): string {
-	const frontmatter = Object.entries(metadata).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join("\n");
+	const frontmatter = Object.entries(metadata).filter(([, value]) => value !== undefined).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join("\n");
 	return ["---", frontmatter, "---", "", `# ${planText ? planTitle(planText) : safeFileNamePart(metadata.task)}`,
 		"", "## 计划详情", "", planText.trim() || "尚未提交", "",
 		...(result ? ["## 实施结果", "", result.trim(), ""] : []),
@@ -167,5 +167,9 @@ function readMetadata(content: string): PlanMetadata | undefined {
 		|| typeof data.createdAt !== "string" || !Number.isFinite(Date.parse(data.createdAt))
 		|| typeof data.updatedAt !== "string" || !Number.isFinite(Date.parse(data.updatedAt))) return undefined;
 	return { schema: SCHEMA, sessionId: data.sessionId, status, task: data.task, adjustmentRounds: data.adjustmentRounds,
-		pendingLaunch: data.pendingLaunch, createdAt: data.createdAt, updatedAt: data.updatedAt };
+		pendingLaunch: data.pendingLaunch, createdAt: data.createdAt, updatedAt: data.updatedAt, ...skillMetadata(data.skill) };
+}
+
+function skillMetadata(value: unknown): Pick<PlanMetadata, "skill"> {
+	return typeof value === "string" && value.trim() ? { skill: value.trim() } : {};
 }

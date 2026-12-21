@@ -5,6 +5,7 @@ import { loadPlanConfig } from "./config.ts";
 import { createPlanFile, findActivePlan, hasPlanSteps, publishPlanFile, renamePlanFile, savePlanFile } from "./file.ts";
 import { phaseMessage } from "./prompts.ts";
 import { switchPlanModel } from "./runtime.ts";
+import { loadPlanSkillBlock, parsePlanInput } from "./skill.ts";
 import { generatePlanTitle } from "./title.ts";
 import { showPlanDecision, type PlanDecisionOptions } from "./tui.ts";
 import type { PlanConfig, PlanRequest, PlanResult, PlanStatus, WorkflowState } from "./types.ts";
@@ -23,6 +24,7 @@ export class PlanWorkflow {
 	private entering: AbortController | undefined;
 	private enteringCompacting = false;
 	private enteringCompactCancelled = false;
+	private warnedSkillUnavailable = false;
 
 	constructor(private readonly pi: ExtensionAPI, private readonly render: () => void) {}
 
@@ -30,10 +32,12 @@ export class PlanWorkflow {
 	restore(ctx: ExtensionContext): void {
 		this.invalidate();
 		this.config = loadPlanConfig();
+		this.warnedSkillUnavailable = false;
 		const document = findActivePlan(ctx.cwd, ctx.sessionManager.getSessionId());
 		this.state = document ? {
 			phase: document.file.metadata.status === "implementing" ? "implementing" : "planning",
-			task: document.file.metadata.task, planText: document.planText, planFile: document.file,
+			task: document.file.metadata.task, skill: document.file.metadata.skill,
+			planText: document.planText, planFile: document.file,
 			adjustmentRounds: document.file.metadata.adjustmentRounds, pendingLaunch: document.file.metadata.pendingLaunch,
 		} : idleState();
 		if (document && Date.parse(ctx.sessionManager.getHeader()?.timestamp ?? "") > Date.parse(document.file.metadata.createdAt)) {
@@ -60,8 +64,10 @@ export class PlanWorkflow {
 	}
 
 	// enter 仅供用户 /plan 调用，标题生成与首次排他创建成功后才进入 planning。
-	async enter(task: string, ctx: ExtensionCommandContext): Promise<void> {
-		if (!task.trim()) { ctx.ui.notify("用法: /plan 任务描述", "info"); return; }
+	async enter(args: string, ctx: ExtensionCommandContext): Promise<void> {
+		const input = parsePlanInput(args);
+		if (input.kind === "empty") { ctx.ui.notify("用法: /plan [/skill:名称] 任务描述", "info"); return; }
+		if (input.kind === "missing-task") { ctx.ui.notify(`用法: /plan /skill:${input.skillName} 任务描述`, "info"); return; }
 		if (this.entering) { ctx.ui.notify("正在创建 plan，请等待或取消创建", "warning"); return; }
 		if (this.state.phase !== "idle") { ctx.ui.notify("已有活动 plan，可输入补充继续或说“退出 plan”", "warning"); return; }
 		const generation = this.generation;
@@ -71,13 +77,27 @@ export class PlanWorkflow {
 			await ctx.waitForIdle();
 			if (generation !== this.generation || controller.signal.aborted) return;
 			this.config = loadPlanConfig();
+			this.warnedSkillUnavailable = false;
+			let task = input.task;
+			let skill: string | undefined;
+			let skillBlock: string | undefined;
+			if (input.kind === "skill") {
+				const loaded = loadPlanSkillBlock(this.pi, input.skillName);
+				if ("block" in loaded) {
+					skill = input.skillName;
+					skillBlock = loaded.block;
+				} else {
+					ctx.ui.notify(`${loaded.message}，按普通 /plan 继续`, "warning");
+					task = input.rawArgs;
+				}
+			}
 			let title: string | undefined;
 			if (this.shouldCompactForPlan(ctx)) {
 				this.enteringCompacting = true;
 				this.enteringCompactCancelled = false;
 				let outcome: Awaited<ReturnType<typeof runPrePlanCompact>>;
 				try {
-					outcome = await runPrePlanCompact(ctx, task.trim(), controller.signal, () => this.enteringCompactCancelled);
+					outcome = await runPrePlanCompact(ctx, task, controller.signal, () => this.enteringCompactCancelled);
 				} finally {
 					this.enteringCompacting = false;
 				}
@@ -93,23 +113,23 @@ export class PlanWorkflow {
 				}
 			}
 			if (!title) {
-				title = await generatePlanTitle(task.trim(), ctx, this.config.planning.model, controller.signal);
+				title = await generatePlanTitle(task, ctx, this.config.planning.model, controller.signal);
 				if (generation !== this.generation || controller.signal.aborted) return;
 				if (!title) { ctx.ui.notify("计划创建已取消，仍为非 plan 状态", "info"); return; }
 			}
-			const file = createPlanFile(ctx.cwd, ctx.sessionManager.getSessionId(), task.trim(), new Date(), title);
+			const file = createPlanFile(ctx.cwd, ctx.sessionManager.getSessionId(), task, new Date(), title, skill);
 			const published = publishPlanFile(file);
 			if (published !== "created") {
 				ctx.ui.notify(published === "exists" ? "同一分钟同名计划已存在，请更换任务名称或下一分钟重试"
 					: "计划文件创建失败，未进入 plan；请检查目录权限及文件系统是否支持排他发布", "warning");
 				return;
 			}
-			this.state = { ...idleState(), phase: "planning", task: task.trim(), planFile: file };
+			this.state = { ...idleState(), phase: "planning", task, skill, planFile: file };
 			this.entering = undefined;
 			this.render();
 			await switchPlanModel(this.pi, ctx, this.config.planning.model);
 			if (generation !== this.generation) return;
-			this.sendPhase(phaseMessage(this.state, this.config), { input: `/plan ${this.state.task}` }, { triggerTurn: true });
+			this.sendPhase(phaseMessage(this.state, this.config, skillBlock), { input: `/plan ${args.trim()}` }, { triggerTurn: true });
 		} catch (error) {
 			if (generation === this.generation && !controller.signal.aborted) ctx.ui.notify(`计划创建未完成：${String(error)}`, "warning");
 		} finally {
@@ -123,7 +143,7 @@ export class PlanWorkflow {
 
 	// dispatch 执行模型请求的合法流转，确认必须来自 UI，终态保留历史 Markdown。
 	async dispatch(request: PlanRequest, ctx: ExtensionContext, signal?: AbortSignal): Promise<PlanResult> {
-		if (request.action === "status") return { text: phaseMessage(this.state, this.config) };
+		if (request.action === "status") return { text: this.activePhaseMessage(ctx) };
 		if (this.state.phase === "idle") throw new Error("只有用户执行 /plan 才能进入计划流程");
 		if (signal?.aborted) return { text: "计划操作已取消，检查点保持不变；等待用户输入。", terminate: true };
 		if (request.action === "submit") return this.submit(request.text ?? "", ctx, signal);
@@ -198,7 +218,7 @@ export class PlanWorkflow {
 		this.state.pendingLaunch = false;
 		this.save(ctx);
 		// 只追加规则，不另开一轮；当前这条用户输入保持原文并接着发送。
-		this.sendPhase(phaseMessage(this.state, this.config), { status: LAUNCH_STATUS }, { triggerTurn: false });
+		this.sendPhase(this.activePhaseMessage(ctx), { status: LAUNCH_STATUS }, { triggerTurn: false });
 		return undefined;
 	}
 
@@ -244,7 +264,20 @@ export class PlanWorkflow {
 		if (generation !== this.generation || !this.state.pendingLaunch || this.launchCancelled) return;
 		this.state.pendingLaunch = false;
 		this.save(ctx);
-		this.sendPhase(phaseMessage(this.state, this.config), { status: LAUNCH_STATUS }, { deliverAs: "followUp", triggerTurn: true });
+		this.sendPhase(this.activePhaseMessage(ctx), { status: LAUNCH_STATUS }, { deliverAs: "followUp", triggerTurn: true });
+	}
+
+	private activePhaseMessage(ctx: ExtensionContext): string {
+		const { phase, skill } = this.state;
+		if (phase !== "idle" && skill) {
+			const loaded = loadPlanSkillBlock(this.pi, skill);
+			if ("block" in loaded) return phaseMessage(this.state, this.config, loaded.block);
+			if (!this.warnedSkillUnavailable) {
+				this.warnedSkillUnavailable = true;
+				ctx.ui.notify(`${loaded.message}，继续当前 plan`, "warning");
+			}
+		}
+		return phaseMessage(this.state, this.config);
 	}
 
 	private shouldCompactForPlan(ctx: ExtensionCommandContext): boolean {

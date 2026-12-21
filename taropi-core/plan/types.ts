@@ -15,6 +15,7 @@ export interface PlanMetadata {
 	sessionId: string;
 	status: PlanStatus;
 	task: string;
+	skill?: string;
 	adjustmentRounds: number;
 	pendingLaunch: boolean;
 	createdAt: string;
@@ -34,6 +35,7 @@ export interface PlanDocument {
 export interface WorkflowState {
 	phase: Phase;
 	task: string;
+	skill?: string;
 	planText: string;
 	planFile?: PlanFile;
 	adjustmentRounds: number;

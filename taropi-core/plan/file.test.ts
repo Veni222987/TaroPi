@@ -27,6 +27,18 @@ function state(cwd: string, sessionId = "session-a"): WorkflowState {
 }
 
 describe("Markdown 检查点", () => {
+	it("可选 Skill 名跨保存恢复，无 Skill 时不写字段", () => {
+		const cwd = tempDir();
+		const plain = state(cwd);
+		expect(findActivePlan(cwd, "session-a")?.file.metadata).not.toHaveProperty("skill");
+		const planFile = createPlanFile(cwd, "session-skill", "任务", new Date(), "有 Skill", "developer");
+		expect(publishPlanFile(planFile)).toBe("created");
+		expect(findActivePlan(cwd, "session-skill")?.file.metadata).toMatchObject({ schema: 1, skill: "developer" });
+		expect(savePlanFile({ ...plain, skill: "developer", planFile }, "planning")).toBe(true);
+		expect(findActivePlan(cwd, "session-skill")?.file.metadata.skill).toBe("developer");
+		expect(savePlanFile({ ...plain, planFile }, "planning")).toBe(true);
+		expect(fs.readFileSync(planFile.path, "utf8")).not.toContain("skill:");
+	});
 	it("入口创建后可恢复，标题更新不改名，状态与正文一次写出", () => {
 		const cwd = tempDir();
 		const current = state(cwd);

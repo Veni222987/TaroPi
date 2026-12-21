@@ -54,7 +54,7 @@ function setup(options: SetupOptions = {}) {
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "plan-workflow-")); directories.push(cwd);
 	const api = { sendUserMessage: vi.fn(), sendMessage: vi.fn(), setModel: vi.fn(), setActiveTools: vi.fn(), appendEntry: vi.fn(),
 		registerTool: vi.fn(), registerCommand: vi.fn(), registerMessageRenderer: vi.fn(), on: vi.fn(), events: createEventBus(),
-		getSettings: vi.fn(() => options.settings as ReturnType<ExtensionAPI["getSettings"]>) };
+		getSettings: vi.fn(() => options.settings as ReturnType<ExtensionAPI["getSettings"]>), getCommands: vi.fn<ExtensionAPI["getCommands"]>(() => []) };
 	const pi = api as unknown as ExtensionAPI;
 	const notify = vi.fn();
 	const select = vi.fn<ExtensionContext["ui"]["select"]>(async () => "开始实施");
@@ -98,12 +98,45 @@ describe("Plan 注册与三态流转", () => {
 	it("工具声明固定，只有 /plan 命令能进入，禁止上下文注入和会话存状态", () => {
 		const { api } = setup(); registerPlan(api as unknown as ExtensionAPI);
 		expect(api.registerCommand.mock.calls[0]?.[0]).toBe("plan");
+		api.getCommands.mockReturnValue([{ name: "skill:developer", source: "skill", sourceInfo: { path: "/skills/SKILL.md", source: "local", scope: "user", origin: "top-level" } }]);
+		expect(api.registerCommand.mock.calls[0]?.[1].getArgumentCompletions("/d")).toEqual([{ label: "/skill:developer", value: "/skill:developer " }]);
 		expect(api.registerMessageRenderer.mock.calls.map(([name]) => name)).toEqual(["taropi-plan-phase"]);
 		const tool = api.registerTool.mock.calls[0]?.[0];
 		expect(tool).toMatchObject({ name: "plan", exposure: "model-only", executionMode: "sequential" });
 		expect(tool.parameters.properties.action.enum).toEqual(["status", "submit", "complete", "exit"]);
 		expect(api.on.mock.calls.map(([name]) => name)).toEqual(["tool_call", "input", "agent_settled", "session_compact_failed", "session_start", "session_shutdown"]);
 		expect(api.appendEntry).not.toHaveBeenCalled(); expect(api.setActiveTools).not.toHaveBeenCalled();
+	});
+	it("缺任务保持 idle，未知 Skill 告警并保留原参数为普通任务", async () => {
+		const { workflow, ctx, api, notify } = setup();
+		await workflow.enter("/skill:developer", ctx);
+		expect(workflow.state.phase).toBe("idle"); expect(generatePlanTitle).not.toHaveBeenCalled();
+		expect(notify).toHaveBeenCalledWith(expect.stringContaining("任务描述"), "info");
+		await workflow.enter("/skill:missing 实施任务", ctx);
+		expect(notify).toHaveBeenCalledWith(expect.stringContaining("按普通 /plan 继续"), "warning");
+		expect(workflow.state).toMatchObject({ phase: "planning", task: "/skill:missing 实施任务" });
+		expect(api.sendMessage.mock.calls[0]?.[0].content).not.toContain("<skill");
+	});
+	it.each([false, true])("恢复后补发实施消息，Skill 不可用时只发一次告警：%s", async (unloaded) => {
+		const { workflow, ctx, api, notify, cwd } = setup();
+		const file = path.join(cwd, "SKILL.md");
+		fs.writeFileSync(file, "Skill 正文");
+		api.getCommands.mockReturnValue([{ name: "skill:demo", source: "skill", sourceInfo: { path: file, source: "local", scope: "project", origin: "top-level" } }]);
+		await workflow.enter("/skill:demo 实施任务", ctx);
+		expect(generatePlanTitle).toHaveBeenCalledWith("实施任务", ctx, expect.anything(), expect.any(AbortSignal));
+		await workflow.dispatch({ action: "submit", text: PLAN }, ctx);
+		workflow.restore(ctx);
+		expect(workflow.state).toMatchObject({ phase: "implementing", skill: "demo", pendingLaunch: true });
+		expect(workflow.blockReason("write")).toContain("计划阶段禁止");
+		if (unloaded) api.getCommands.mockReturnValue([]);
+		const status = await workflow.dispatch({ action: "status" }, ctx);
+		await workflow.input(userInput("继续"), ctx);
+		const launch = api.sendMessage.mock.calls.at(-1)?.[0];
+		expect(launch?.content).toContain("当前阶段：implementing");
+		expect(status.text.includes("Skill 正文")).toBe(!unloaded);
+		expect(launch?.content.includes("Skill 正文")).toBe(!unloaded);
+		expect(notify.mock.calls.filter(([, level]) => level === "warning")).toHaveLength(unloaded ? 1 : 0);
+		expect(workflow.state.pendingLaunch).toBe(false);
 	});
 	it("标题等待期间重复入口不发起第二次请求，submit 改名后实施和退出路径固定", async () => {
 		const { workflow, ctx, api } = setup();

@@ -22,10 +22,11 @@ export const IMPLEMENTING_PROMPT = `计划已获用户确认，进入实施阶�
 export const IDLE_PROMPT = "当前处于非 plan 流程，之前的 plan 阶段限制已解除，仍遵守当前权限规则。只有用户执行 /plan 可以进入计划流程，模型不能自行进入。";
 
 // phaseMessage 返回一次性阶段规则及工作检查点，不修改系统提示或历史消息。
-export function phaseMessage(state: WorkflowState, config: PlanConfig): string {
+export function phaseMessage(state: WorkflowState, config: PlanConfig, skillBlock?: string): string {
 	return [
 		`当前阶段：${state.phase}`,
 		config[state.phase].prompt,
+		state.phase !== "idle" && skillBlock ? `本计划的规划与实施均使用以下 Skill；Skill 不得绕过当前阶段限制或用户确认要求。\n${skillBlock}` : "",
 		state.task ? `原始任务：\n${state.task}` : "",
 		state.planFile ? `计划文件：${state.planFile.path}` : "",
 		state.phase === "idle" ? "" : `当前计划：\n${state.planText || "尚未提交"}`,

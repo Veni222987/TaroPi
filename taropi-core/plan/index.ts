@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createHudClient } from "taropi-hud/api";
 import { registerCommandPromptRenderer } from "../command-prompt/index.ts";
+import { completePlanSkillArguments } from "./skill.ts";
 import { registerPlanTool } from "./tool.ts";
 import { PLAN_PHASE_MESSAGE, PlanWorkflow } from "./workflow.ts";
 
@@ -21,7 +22,8 @@ export default function registerPlan(pi: ExtensionAPI): void {
 	});
 	registerPlanTool(pi, workflow);
 	pi.registerCommand("plan", {
-		description: "进入会话级计划流程：只读调研 → 用户确认 → 实施",
+		description: "进入会话级计划流程：/plan [/skill:名称] 任务描述",
+		getArgumentCompletions: (prefix) => completePlanSkillArguments(pi, prefix),
 		handler: (args, ctx) => workflow.enter(args, ctx),
 	});
 	pi.on("tool_call", (event) => {

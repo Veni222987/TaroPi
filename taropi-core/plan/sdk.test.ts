@@ -20,11 +20,17 @@ afterEach(() => {
 interface FixtureOptions {
 	failPrePlanCompaction?: boolean;
 	prePlanSummary?: string;
+	withSkill?: boolean;
 }
 
 async function fixture(cancelCompaction = false, pauseTitle = false, fixtureOptions: FixtureOptions = {}) {
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "plan-sdk-")); directories.push(cwd);
 	const agentDir = path.join(cwd, "agent"); fs.mkdirSync(agentDir);
+	const skillPath = path.join(cwd, "demo", "SKILL.md");
+	if (fixtureOptions.withSkill) {
+		fs.mkdirSync(path.dirname(skillPath));
+		fs.writeFileSync(skillPath, "---\nname: demo\ndescription: 测试 Skill\n---\n测试 Skill 正文\n");
+	}
 	const configPath = path.join(agentDir, "plan.json");
 	fs.writeFileSync(configPath, JSON.stringify({ planning: { model: "plan-test/planner" }, implementing: { model: "plan-test/implementer" } }));
 	vi.spyOn(configModule, "loadPlanConfig").mockImplementation(() => originalConfig(configPath));
@@ -155,7 +161,8 @@ async function fixture(cancelCompaction = false, pauseTitle = false, fixtureOpti
 	};
 	async function open(selectedModel = model, restoreQueues = false): Promise<AgentSession> {
 		const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noSkills: true,
-			noThemes: true, noPromptTemplates: true, noContextFiles: true, extensionFactories: [registerPlan, compactionExtension] });
+			noThemes: true, noPromptTemplates: true, noContextFiles: true, extensionFactories: [registerPlan, compactionExtension],
+			additionalSkillPaths: fixtureOptions.withSkill ? [skillPath] : [] });
 		await resourceLoader.reload();
 		const { session } = await createAgentSession({ cwd, agentDir, model: selectedModel, modelRuntime: runtime, settingsManager,
 			sessionManager, resourceLoader, tools: ["read", "bash", "edit", "write", "plan"], thinkingLevel: "medium" });
@@ -229,14 +236,14 @@ describe("真实 AgentSession 缓存与恢复回归", () => {
 			expect(f.errors).toEqual([]); expect(f.prefixErrors).toEqual([]);
 		} finally { session.dispose(); }
 	});
-	it("阶段内只追加；拒绝写入、abort、补充后继续；确认后只压缩和切模型一次", async () => {
-		const f = await fixture(); const session = await f.open();
+	it("Skill 跨 compact 沿用；阶段内只追加；拒绝写入、中断、补充后继续；确认后只启动一次", async () => {
+		const f = await fixture(false, false, { withSkill: true }); const session = await f.open();
 		try {
 			const tools = session.getActiveToolNames();
 			expect(tools).toContain("plan");
-			await session.prompt("已有对话"); await session.prompt("/plan 修复缓存"); await session.waitForIdle();
+			await session.prompt("已有对话"); await session.prompt("/plan /skill:demo 修复缓存"); await session.waitForIdle();
 			expect(fs.existsSync(path.join(f.cwd, "implementation.txt"))).toBe(false);
-			expect(findActivePlan(f.cwd, f.sessionManager.getSessionId())?.file.metadata.status).toBe("planning");
+			expect(findActivePlan(f.cwd, f.sessionManager.getSessionId())?.file.metadata).toMatchObject({ status: "planning", skill: "demo", task: "修复缓存" });
 			expect(path.basename(findActivePlan(f.cwd, f.sessionManager.getSessionId())!.file.path)).toMatch(/^预压计划-/);
 			const pending = session.prompt("中断测试"); await f.abortStarted; await session.abort(); await pending;
 			await session.prompt("中断后继续");
@@ -256,10 +263,17 @@ describe("真实 AgentSession 缓存与恢复回归", () => {
 			expect(session.model?.id).toBe("implementer"); expect(session.getActiveToolNames()).toEqual(tools);
 			const phaseEntries = (phase: string) => f.sessionManager.getEntries().filter((entry) => entry.type === "custom_message" && entry.customType === "taropi-plan-phase" && entry.display === true && JSON.stringify(entry.content).includes(phase));
 			expect(phaseEntries("当前阶段：planning")).toHaveLength(1);
-			expect(phaseEntries("当前阶段：planning")[0]).toMatchObject({ details: { input: expect.stringMatching(/^\/plan /) } });
+			expect(phaseEntries("当前阶段：planning")[0]).toMatchObject({ details: { input: "/plan /skill:demo 修复缓存" } });
 			expect(phaseEntries("当前阶段：implementing")).toHaveLength(1);
 			expect(phaseEntries("当前阶段：implementing")[0]).toMatchObject({ details: { status: "🧭 plan 已进入实施阶段" } });
 			expect(f.sessionManager.getEntries().filter((entry) => entry.type === "message" && entry.message.role === "user" && JSON.stringify(entry.message.content).includes("当前阶段"))).toEqual([]);
+			const references = `References are relative to ${path.join(f.cwd, "demo")}.`;
+			for (const phase of ["planning", "implementing"]) {
+				const request = f.requests.find(({ messages }) => JSON.stringify(messages.at(-1)).includes(`当前阶段：${phase}`));
+				expect(JSON.stringify(request?.messages.at(-1))).toContain('<skill name=\\"demo\\"');
+				expect(JSON.stringify(request?.messages.at(-1))).toContain(references);
+				expect(JSON.stringify(request?.messages.at(-1))).toContain("测试 Skill 正文");
+			}
 			const changes = f.sessionManager.getEntries().filter((entry) => entry.type === "model_change" && entry.modelId === "implementer");
 			expect(changes).toHaveLength(1);
 			for (const request of f.requests) {
@@ -271,6 +285,7 @@ describe("真实 AgentSession 缓存与恢复回归", () => {
 			expect(f.titleRequests).toHaveLength(0);
 			expect(f.compactInstructions[0]).toContain("计划标题：");
 			expect(f.compactInstructions[0]).toContain("修复缓存");
+			expect(f.compactInstructions[0]).not.toContain("/skill:demo");
 			expect(f.sessionManager.getBranch().find((entry) => entry.type === "compaction")).toMatchObject({ summary: expect.stringContaining("计划标题：预压计划") });
 			expect(JSON.stringify(session.messages)).not.toContain("为任务生成简短文件名标题");
 			expect(JSON.stringify(session.messages)).not.toContain('"text":"缓存计划"');
