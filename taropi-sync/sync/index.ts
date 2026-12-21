@@ -1,7 +1,6 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getAgentDirectory, getSyncDirectory, loadSyncConfig, SYNC_REPO_COMPONENT, type SyncConfig, type SyncRule } from "./config.ts";
 import { createGitRepo, type SyncRepo } from "./git.ts";
 import { applyRule, hashText, projectRule } from "./rules.ts";
@@ -20,6 +19,8 @@ export interface SyncDependencies {
   repo: SyncRepo;
   now?: () => Date;
 }
+
+type SyncNotify = (message: string, level: "info" | "warning") => void;
 
 const LOCK_STALE_MS = 2 * 60 * 1000;
 
@@ -74,25 +75,27 @@ export async function runSync(config: SyncConfig, deps: SyncDependencies): Promi
 }
 
 // runAutoSync 会话开始时自动同步入口：读配置、获取多进程锁、执行同步并通知结果。
-export async function runAutoSync(ctx: ExtensionContext, deps?: Partial<SyncDependencies>): Promise<void> {
+export async function runAutoSync(notify: SyncNotify, deps?: Partial<SyncDependencies>): Promise<void> {
   const syncDir = deps?.syncDir ?? getSyncDirectory();
   const loaded = loadSyncConfig(join(syncDir, "config.json"));
-  if (loaded.error) notify(ctx, `同步配置有问题：${loaded.error}`, "warning");
+  if (loaded.error) notify(`同步配置有问题：${loaded.error}`, "warning");
   if (!loaded.config.repo || !loaded.config.autoSync) return;
   if (!acquireLock(join(syncDir, "repo.lock"))) return;
+  let report: SyncReport;
   try {
-    const report = await runSync(loaded.config, {
+    report = await runSync(loaded.config, {
       agentDir: deps?.agentDir ?? getAgentDirectory(),
       syncDir,
       repo: deps?.repo ?? createGitRepo(loaded.config.repo, join(syncDir, "repo")),
       now: deps?.now,
     });
-    notifyReport(ctx, report);
   } catch (error) {
-    notify(ctx, `配置同步失败：${errorText(error)}`, "warning");
+    notify(`配置同步失败：${errorText(error)}`, "warning");
+    return;
   } finally {
     releaseLock(join(syncDir, "repo.lock"));
   }
+  notifyReport(notify, report);
 }
 
 type Decision =
@@ -147,18 +150,14 @@ function backupLocal(rulePath: string, localFile: string, deps: SyncDependencies
   return backup;
 }
 
-function notifyReport(ctx: ExtensionContext, report: SyncReport): void {
+function notifyReport(notify: SyncNotify, report: SyncReport): void {
   if (report.pulled.length > 0) {
     const backup = report.backups.length > 0 ? `；冲突前的本地内容已备份到 ${report.backups.join("、")}` : "";
-    notify(ctx, `已从远程同步：${report.pulled.join("、")}，执行 /reload 生效${backup}`, "info");
+    notify(`已从远程同步：${report.pulled.join("、")}，执行 /reload 生效${backup}`, "info");
   } else if (report.pushed.length > 0) {
-    notify(ctx, `已推送：${report.pushed.join("、")}`, "info");
+    notify(`已推送：${report.pushed.join("、")}`, "info");
   }
-  if (report.errors.length > 0) notify(ctx, `部分配置未能同步：${report.errors.join("；")}`, "warning");
-}
-
-function notify(ctx: ExtensionContext, message: string, type: "info" | "warning" | "error"): void {
-  if (ctx.hasUI) ctx.ui.notify(message, type);
+  if (report.errors.length > 0) notify(`部分配置未能同步：${report.errors.join("；")}`, "warning");
 }
 
 function acquireLock(lock: string): boolean {

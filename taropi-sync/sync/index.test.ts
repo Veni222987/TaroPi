@@ -1,9 +1,12 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import registerTaroSync from "../index.ts";
+import * as syncConfig from "./config.ts";
 import { saveSyncConfig, type SyncConfig } from "./config.ts";
+import * as syncGit from "./git.ts";
 import type { SyncRepo } from "./git.ts";
 import { runAutoSync, runSync } from "./index.ts";
 import { hashText } from "./rules.ts";
@@ -13,6 +16,7 @@ const directories: string[] = [];
 const now = () => new Date("2026-11-30T00:17:00.000Z");
 
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
@@ -150,22 +154,45 @@ describe("三方同步", () => {
 });
 
 describe("启动自动同步", () => {
-  function context(hasUI = true): { ctx: ExtensionContext; notify: ReturnType<typeof vi.fn> } {
-    const notify = vi.fn();
-    return { ctx: { hasUI, ui: { notify } } as unknown as ExtensionContext, notify };
-  }
+  it.each(["reload", "resume"] as const)("%s 后跳过迟到通知，并释放同步锁", async (reason) => {
+    const dirs = layout();
+    saveSyncConfig(config([{ path: "keybindings.json" }]), join(dirs.syncDir, "config.json"));
+    write(join(dirs.syncDir, "repo", "taropi", "keybindings.json"), "remote\n");
+    vi.spyOn(syncConfig, "getSyncDirectory").mockReturnValue(dirs.syncDir);
+    vi.spyOn(syncConfig, "getAgentDirectory").mockReturnValue(dirs.agentDir);
+    type Prepared = Awaited<ReturnType<SyncRepo["prepare"]>>;
+    let ready!: (value: Prepared) => void;
+    let fail!: (error: Error) => void;
+    const preparing = new Promise<Prepared>((resolve, reject) => { ready = resolve; fail = reject; });
+    vi.spyOn(syncGit, "createGitRepo").mockReturnValue({ ...repo(false), prepare: () => preparing });
+    const on = vi.fn();
+    registerTaroSync({ on, registerCommand: vi.fn() } as unknown as ExtensionAPI);
+    const handler = (event: string) => on.mock.calls.find(([name]) => name === event)![1];
+    const hasUI = vi.fn(() => { throw new Error("stale ctx"); });
+    const ctx = { get hasUI() { return hasUI(); } } satisfies Pick<ExtensionContext, "hasUI">;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    handler("session_start")({ reason: "startup" }, ctx);
+    expect(() => mkdirSync(join(dirs.syncDir, "repo.lock"))).toThrow();
+    handler("session_shutdown")({ reason }, ctx);
+    if (reason === "resume") fail(new Error("fetch failed"));
+    else ready({ dir: "", empty: false });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(hasUI).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    expect(() => mkdirSync(join(dirs.syncDir, "repo.lock"))).not.toThrow();
+    if (reason === "reload") expect(read(join(dirs.agentDir, "keybindings.json"))).toBe("remote\n");
+  });
 
   it("未配置仓库或关闭自动同步时直接返回", async () => {
     const dirs = layout();
     saveSyncConfig({ version: 1, autoSync: true, rules: [] }, join(dirs.syncDir, "config.json"));
-    const first = context();
-    await runAutoSync(first.ctx, dirs);
-    expect(first.notify).not.toHaveBeenCalled();
+    const notify = vi.fn();
+    await runAutoSync(notify, dirs);
+    expect(notify).not.toHaveBeenCalled();
 
     saveSyncConfig(config([], false), join(dirs.syncDir, "config.json"));
-    const second = context();
-    await runAutoSync(second.ctx, dirs);
-    expect(second.notify).not.toHaveBeenCalled();
+    await runAutoSync(notify, dirs);
+    expect(notify).not.toHaveBeenCalled();
   });
 
   it("锁被占用时跳过", async () => {
@@ -173,27 +200,20 @@ describe("启动自动同步", () => {
     saveSyncConfig(config([{ path: "keybindings.json" }]), join(dirs.syncDir, "config.json"));
     mkdirSync(join(dirs.syncDir, "repo.lock"));
     const publish = vi.fn(async () => true);
-    const { ctx } = context();
-    await runAutoSync(ctx, { ...dirs, repo: repo(true, publish) });
+    await runAutoSync(vi.fn(), { ...dirs, repo: repo(true, publish) });
     expect(publish).not.toHaveBeenCalled();
   });
 
-  it("拉取时提示 reload，无变化不通知，无界面不调用 UI", async () => {
+  it("拉取时提示 reload，无变化不通知", async () => {
     const dirs = layout();
     write(join(dirs.syncDir, "repo", "taropi", "keybindings.json"), "remote\n");
     saveSyncConfig(config([{ path: "keybindings.json" }]), join(dirs.syncDir, "config.json"));
-    const visible = context();
-    await runAutoSync(visible.ctx, { ...dirs, repo: repo(false), now });
-    expect(visible.notify).toHaveBeenCalledWith(expect.stringContaining("执行 /reload 生效"), "info");
+    const notify = vi.fn();
+    await runAutoSync(notify, { ...dirs, repo: repo(false), now });
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("执行 /reload 生效"), "info");
 
-    const quiet = context();
-    await runAutoSync(quiet.ctx, { ...dirs, repo: repo(false), now });
-    expect(quiet.notify).not.toHaveBeenCalled();
-
-    write(join(dirs.syncDir, "repo", "taropi", "keybindings.json"), "remote-again\n");
-    const headless = context(false);
-    await runAutoSync(headless.ctx, { ...dirs, repo: repo(false), now });
-    expect(headless.notify).not.toHaveBeenCalled();
-    expect(read(join(dirs.agentDir, "keybindings.json"))).toBe("remote-again\n");
+    notify.mockClear();
+    await runAutoSync(notify, { ...dirs, repo: repo(false), now });
+    expect(notify).not.toHaveBeenCalled();
   });
 });
