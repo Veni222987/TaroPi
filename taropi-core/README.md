@@ -151,7 +151,7 @@ core 入口直接注册 npm 依赖 `pi-compact-tools`，无需再单独安装其
 
 提供四个工具：`web_search`、`fetch_content`、`get_search_content`、`source_check`。搜索源覆盖 Brave、Exa、OpenAI；抓取覆盖网页正文、GitHub 仓库/文件、图片和本地 PDF 文本解析。
 
-**无需任何 API key 即可使用**：Exa 在未配置 Key 时通过本机 [`mcporter`](https://github.com/badlogic/mcporter) 调用其托管 MCP 实现零配置搜索，开箱即用（需要 `mcporter` 在 PATH 中）。
+**无需 API Key 即可使用**：Exa 未配置 Key 时用官方 TypeScript MCP 客户端直连 Exa 托管服务，不需要额外命令或 Pi MCP 配置。
 
 如需接入其他搜索提供商，编辑 `~/.pi/agent/web-search.json`：
 
@@ -268,7 +268,7 @@ TaroPi/
 
 新建 `../taropi-plain/skills/name/SKILL.md`（frontmatter 含 name / description），无需改 package.json，/reload 即可生效。
 
-已有 skill：`diagram-drawio`（用 mcporter 调 drawio MCP 画架构图、流程图并导出）。首次使用先运行 `../taropi-plain/skills/diagram-drawio/scripts/setup.sh`，可加 `--dry-run` 预览改动；脚本幂等，会补全 `~/.mcporter/mcporter.json` 的 drawio 条目、启动 keep-alive 守护进程，安装无头浏览器 `chrome-headless-shell` 到 `~/.local/bin`（`--no-browser` 可跳过），并建好 `~/.local/share/next-drawio/{src,exported}`。预览用 `preview.sh start|stop|status` 管理。
+已有 skill：`diagram-drawio`（用 Pi 原生 `codemode` 调 drawio MCP 画图并导出）。首次使用运行 `../taropi-plain/skills/diagram-drawio/scripts/setup.sh`，可加 `--dry-run` 预览变更。脚本补全 Pi 用户级 `mcp.json`、创建数据目录，并安装无头浏览器（`--no-browser` 可跳过）；配置变更后执行 `/reload`。预览用 `preview.sh start|stop|status` 管理。
 
 ## 依赖
 

@@ -1,6 +1,5 @@
-// Exa 搜索适配器：优先使用 API Key 调用官方 REST 接口；无 Key 时通过本机 mcporter
-// 调用 Exa 托管 MCP（https://mcp.exa.ai/mcp）实现零配置搜索，不修改用户 mcporter 配置。
-import { execFile } from "node:child_process";
+// Exa 搜索适配器：有 Key 时调用官方 REST 接口，无 Key 时直连 Exa 托管 MCP。
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { loadWebSearchConfig, resolveApiBaseUrl } from "../config.ts";
 import { hasCredentialSource, redactCredential, resolveCredential } from "../credential.ts";
 import { apiFetch } from "../network/request.ts";
@@ -133,37 +132,28 @@ function parseMcpText(text: string): McpParsedResult[] {
     .filter((r) => r.url.length > 0);
 }
 
-/** callExaMcp 通过本机 mcporter CLI 以子进程方式调用 Exa 托管 MCP 的指定工具 */
-export function callExaMcp(toolName: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      "mcporter",
-      ["call", "--http-url", EXA_MCP_URL, toolName, "--args", JSON.stringify(args), "--output", "json"],
-      { timeout: MCP_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, signal },
-      (err, stdout, stderr) => {
-        if (err) {
-          reject(new Error(err.name === "AbortError" ? "Aborted" : `mcporter call failed: ${err.message}${stderr ? `\n${stderr.slice(0, 300)}` : ""}`));
-          return;
-        }
-        try {
-          const parsed = JSON.parse(stdout) as { content?: Array<{ type?: string; text?: string }>; isError?: boolean };
-          const text = parsed.content?.find((c) => c.type === "text" && typeof c.text === "string")?.text;
-          if (!text) {
-            reject(new Error("Exa MCP returned an empty response"));
-            return;
-          }
-          if (parsed.isError) {
-            reject(new Error(text));
-            return;
-          }
-          resolve(text);
-        } catch (parseErr) {
-          reject(new Error(`Failed to parse mcporter output: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`));
-        }
-      },
-    );
-    signal?.addEventListener("abort", () => child.kill(), { once: true });
+// callExaMcp 调用 Exa 托管 MCP，连接和工具调用共享同一个超时。
+export async function callExaMcp(toolName: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+  const timeout = AbortSignal.timeout(MCP_TIMEOUT_MS);
+  const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  deadline.throwIfAborted();
+  const client = new Client({ name: "taropi-exa", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(EXA_MCP_URL), {
+    fetch: (input, init) => fetch(input, {
+      ...init,
+      signal: init?.signal ? AbortSignal.any([deadline, init.signal]) : deadline,
+    }),
   });
+  try {
+    await client.connect(transport, { signal: deadline });
+    const result = await client.callTool({ name: toolName, arguments: args }, { signal: deadline });
+    const text = result.content?.find((block) => block.type === "text")?.text;
+    if (result.isError) throw new Error(text || "Exa MCP tool failed");
+    if (!text) throw new Error("Exa MCP returned an empty response");
+    return text;
+  } finally {
+    await client.close().catch(() => {});
+  }
 }
 
 function buildMcpQuery(query: string, options: SearchOptions): string {
@@ -194,9 +184,6 @@ async function searchWithMcp(query: string, options: SearchOptions): Promise<Sea
     }, options.signal);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    if (message.toLowerCase().includes("not found") || message.toLowerCase().includes("command not found") || message.includes("ENOENT")) {
-      throw new Error(`Exa search unavailable: mcporter CLI is required for key-less Exa MCP search but was not found. Install mcporter, or set "exaApiKey" in web-search.json / EXA_API_KEY.`);
-    }
     throw new Error(`Exa MCP search failed: ${message}`);
   }
   const results = parseMcpText(text);

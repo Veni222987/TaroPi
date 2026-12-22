@@ -3,7 +3,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearWebSearchConfigCache } from "../config.ts";
-import { exaProvider, hasExaApiKey } from "./exa.ts";
+import { callExaMcp, exaProvider, hasExaApiKey } from "./exa.ts";
+
+const mcp = vi.hoisted(() => ({ connect: vi.fn(), callTool: vi.fn(), close: vi.fn() }));
+vi.mock("@modelcontextprotocol/client", () => ({
+	Client: class { connect = mcp.connect; callTool = mcp.callTool; close = mcp.close; },
+	StreamableHTTPClientTransport: class {},
+}));
 
 let tempDir: string;
 
@@ -50,37 +56,35 @@ describe("exaProvider", () => {
 	});
 });
 
-describe("exaProvider（无 Key，走 mcporter MCP）", () => {
+describe("exaProvider（无 Key，直连托管 MCP）", () => {
 	beforeEach(() => {
-		vi.resetModules();
+		mcp.connect.mockReset().mockResolvedValue(undefined);
+		mcp.callTool.mockReset();
+		mcp.close.mockReset().mockResolvedValue(undefined);
 	});
 
-	afterEach(() => {
-		vi.doUnmock("node:child_process");
-		vi.resetModules();
-	});
-
-	it("无 Key 时通过 mcporter 调用托管 MCP", async () => {
-		vi.doMock("node:child_process", () => ({
-			execFile: (_cmd: string, _args: string[], _opts: unknown, cb: (err: Error | null, stdout: string, stderr: string) => void) => {
-				cb(null, JSON.stringify({ content: [{ type: "text", text: "Title: T\nURL: https://mcp.example.com\nHighlights:\nsome content" }] }), "");
-				return { kill: () => {} };
-			},
-		}));
-		const { exaProvider: freshExaProvider } = await import("./exa.ts");
-		const result = await freshExaProvider.search("q", {});
+	it("解析托管 MCP 的搜索结果并关闭连接", async () => {
+		mcp.callTool.mockResolvedValue({ content: [{ type: "text", text: "Title: T\nURL: https://mcp.example.com\nHighlights:\nsome content" }] });
+		const result = await exaProvider.search("q", {});
 		expect(result?.results[0].url).toBe("https://mcp.example.com");
+		expect(mcp.callTool).toHaveBeenCalledWith(expect.objectContaining({ name: "web_search_exa" }), expect.objectContaining({ signal: expect.any(AbortSignal) }));
+		expect(mcp.close).toHaveBeenCalledOnce();
 	});
 
-	it("mcporter 缺失时给出安装提示", async () => {
-		vi.doMock("node:child_process", () => ({
-			execFile: (_cmd: string, _args: string[], _opts: unknown, cb: (err: NodeJS.ErrnoException | null, stdout: string, stderr: string) => void) => {
-				const err = new Error("spawn mcporter ENOENT") as NodeJS.ErrnoException;
-				cb(err, "", "");
-				return { kill: () => {} };
-			},
-		}));
-		const { exaProvider: freshExaProvider } = await import("./exa.ts");
-		await expect(freshExaProvider.search("q", {})).rejects.toThrow(/mcporter CLI is required/);
+	it.each([
+		[{ content: [] }, "empty response"],
+		[{ isError: true, content: [{ type: "text", text: "rate limited" }] }, "rate limited"],
+	])("拒绝无效响应并关闭连接", async (response, message) => {
+		mcp.callTool.mockResolvedValue(response);
+		await expect(callExaMcp("search", {})).rejects.toThrow(message);
+		expect(mcp.close).toHaveBeenCalledOnce();
+	});
+
+	it("连接失败时仍清理，预先取消时不连接", async () => {
+		mcp.connect.mockRejectedValue(new Error("offline"));
+		await expect(callExaMcp("search", {})).rejects.toThrow("offline");
+		expect(mcp.close).toHaveBeenCalledOnce();
+		await expect(callExaMcp("search", {}, AbortSignal.abort())).rejects.toThrow();
+		expect(mcp.connect).toHaveBeenCalledOnce();
 	});
 });

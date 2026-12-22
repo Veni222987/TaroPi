@@ -33,7 +33,7 @@ web-access/
 支持 **Brave**、**Exa**、**OpenAI** 三个来源：
 
 - **Brave**：REST API，需要 `braveApiKey` 或 `BRAVE_API_KEY`。
-- **Exa**：有 `exaApiKey`/`EXA_API_KEY` 时走官方 API；无 Key 时通过本机 [`mcporter`](https://github.com/badlogic/mcporter) 调用 Exa 托管 MCP（`https://mcp.exa.ai/mcp`），零配置可用。
+- **Exa**：有 `exaApiKey`/`EXA_API_KEY` 时走官方 API；无 Key 时用 `@modelcontextprotocol/client` 直连 Exa 托管 MCP（`https://mcp.exa.ai/mcp`），不需要用户配置 MCP。
 - **OpenAI**：仅实现 Responses API 的托管 `web_search` 工具（不支持 `alpha/search`）。认证优先使用 Pi 的 `openai-codex`/`openai` 登录凭据，其次 `openaiApiKey`/`OPENAI_API_KEY`；支持自定义网关地址（`openaiResponsesUrl`）和模型（`openaiSearchModel`）。
 
 默认自动选源顺序：Exa → Brave → OpenAI；当前会话为 OpenAI Codex 模型时优先 OpenAI。可通过 `web-search.json` 的 `searchProviderOrder` 覆盖整体顺序；显式指定单个 provider 时不会静默切换到其他来源。

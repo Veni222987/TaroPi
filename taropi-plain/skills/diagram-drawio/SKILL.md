@@ -1,15 +1,15 @@
 ---
 name: diagram-drawio
-description: 用 drawio MCP（经 mcporter 调用）绘制架构图、流程图、时序图、部署图等 draw.io 图表，并导出 drawio、PNG、SVG。仅当用户明确要求画图表、改图表或导出 .drawio 文件时使用；生成或修改位图、照片、插画请用 draw skill，不要主动为其他任务配图。
+description: 用 drawio MCP（经 Pi 原生 codemode 调用）绘制架构图、流程图、时序图、部署图等 draw.io 图表，并导出 drawio、PNG、SVG。仅当用户明确要求画图表、改图表或导出 .drawio 文件时使用；生成或修改位图、照片、插画请用 draw skill，不要主动为其他任务配图。
 ---
 
 # draw.io 画图
 
-通过 mcporter 调用 `@next-ai-drawio/mcp-server`，由 Agent 写 draw.io XML，MCP 负责校验、预览、保存和导出。
+通过 Pi 原生 `codemode` 调用 `@next-ai-drawio/mcp-server`，由 Agent 写 draw.io XML，MCP 负责校验、预览、保存和导出。
 
 ## 1. 环境准备
 
-每次使用前先跑一次，已配置时它什么都不会改：
+首次使用或连接失败时核对配置，已配置时无需重跑：
 
 ```bash
 bash <skill目录>/scripts/setup.sh --dry-run
@@ -18,14 +18,13 @@ bash <skill目录>/scripts/setup.sh
 
 `--dry-run` 只打印将要做的改动。脚本做这些事，且可重复执行：
 
-- 在 `~/.mcporter/mcporter.json`（可用 `MCPORTER_CONFIG` 覆盖）里补全 `drawio` 条目。已有条目只补缺少的 `lifecycle` 和 `env.DRAWIO_DATA_DIR`，不覆盖其他字段；有改动时先备份为 `mcporter.json.bak-<时间戳>`。
-- 设为 `keep-alive` 并启动 daemon。mcporter 默认每次调用新起进程，而画布会话存在 MCP 进程里，不保活就对不上同一张图。
+- 在 `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/mcp.json` 里补全 `drawio` 条目；`PI_MCP_CONFIG` 可单独指定脚本写入目标，Pi 不读取该变量。保留已有条目，只补缺失的环境变量，有改动时先备份。
+- 改完在 Pi 中执行 `/reload`，再用 `/mcp` 确认连接。画布状态存于当前 Pi 的 MCP 进程，开图、编辑和导出在同一 Pi 会话中完成。
 - 补 `env.BROWSER=none`，不让 MCP 自己去打开浏览器，预览页由下面的无头浏览器打开。
 - 调用 `scripts/install-browser.sh` 把 `chrome-headless-shell` 装到 `~/.local/bin`（已装就跳过）。默认从 npmmirror 的 Chrome for Testing 镜像下载 156.0.8078.80，约 120MB，缓存在 `~/.cache/next-drawio`。不想装用 `--no-browser`。
 - 建好下面两个目录。
-- 配置有变更且 daemon 正在运行时会重启 daemon，未保存的画布会话会断开，已保存的 `.drawio` 不受影响。
 
-不再使用时用 `mcporter daemon stop` 关掉常驻进程。MCP 由 `npx @latest` 按需拉取，首次调用需要联网，会比较慢。
+重载或关闭 Pi 会结束该 MCP 进程；先保存或导出画布。MCP 由 `npx` 按需拉取，首次连接需要联网。
 
 ## 2. 目录约定
 
@@ -54,16 +53,21 @@ bash <skill目录>/scripts/setup.sh
 
 ## 4. 调用方式
 
-统一用 `mcporter call drawio.<工具>`。短参数用 `key=value`，长 XML 用 JSON 文件传，避免 shell 转义：
+将以下 JavaScript 分别作为 `codemode` 的输入。先用 `return await api("drawio.start_session", "drawio.create_new_diagram", "drawio.export_diagram")` 核对签名。每次检查返回的 `isError`，成功后再继续。
 
-```bash
-mcporter call drawio.start_session --timeout 120000
-bash <skill目录>/scripts/preview.sh start "<Browser URL>"
+```js
+return await tools.mcp__drawio__start_session({});
+```
 
-node -e 'const fs=require("fs");fs.writeFileSync("/tmp/args.json",JSON.stringify({xml:fs.readFileSync("/tmp/diagram.xml","utf8")}))'
-mcporter call drawio.create_new_diagram --args "$(cat /tmp/args.json)" --timeout 120000
+按第 5 节打开上一步返回的预览 URL，再提交图形 XML：
 
-mcporter call drawio.export_diagram path="$HOME/.local/share/next-drawio/exported/架构图.png" format=png --timeout 60000
+```js
+const xml = await tools.read({ path: "/tmp/diagram.xml" });
+return await tools.mcp__drawio__create_new_diagram({ xml });
+```
+
+```js
+return await tools.mcp__drawio__export_diagram({ path: "/绝对路径/next-drawio/exported/架构图.png", format: "png" });
 ```
 
 `format` 可选 `drawio`、`png`、`svg`、`drawio.svg`。只发 `mxCell` 元素，服务端会补外层包装。
@@ -98,7 +102,7 @@ bash <skill目录>/scripts/preview.sh stop
 - 浏览器路径按 `DRAWIO_CHROME`、`~/.local/bin/chrome-headless-shell`、`PATH` 的顺序查找。
 - 想自己在本机浏览器里看实时预览，把 `Browser URL` 的端口转发出来即可，端口转发取决于各自的终端或编辑器，本 skill 不负责。
 
-导出失败时，先 `preview.sh status` 确认预览在跑且地址对应当前会话，再确认 `mcporter daemon status` 里 `drawio` 是 `connected`。没有安装浏览器且装不了时，只能交付 `src/` 里自动保存的 `.drawio`，并如实说明没有做过图片自检。`create_new_diagram` 的 XML 校验在服务端完成，不依赖浏览器。
+导出失败时，先 `preview.sh status` 确认预览在跑且地址对应当前会话，再确认 Pi 的 `/mcp` 里 `drawio` 是 `connected`。没有安装浏览器且装不了时，只能交付 `src/` 里自动保存的 `.drawio`，并如实说明没有做过图片自检。`create_new_diagram` 的 XML 校验在服务端完成，不依赖浏览器。
 
 ## 6. 自定义规则
 
