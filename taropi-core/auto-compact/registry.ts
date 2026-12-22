@@ -97,7 +97,12 @@ export function buildRegistryRules(rules: readonly AutoCompactRule[], now = Date
   });
 }
 
-// resumeRegistryRules 按策略恢复规则状态：未变更且尚未到期的规则保留原计划，其余按当前时间重算。
+// disarmIdleRules 清除上一轮对话的闲置到期时间，保留周期策略。
+export function disarmIdleRules(rules: readonly RegistryRule[]): RegistryRule[] {
+  return rules.map((rule) => rule.type === "idle" ? { ...rule, nextAt: null } : rule);
+}
+
+// resumeRegistryRules 恢复未变更的闲置倒计时（含已到期）及尚未到期的周期计划。
 export function resumeRegistryRules(
   previous: readonly RegistryRule[] | undefined,
   rules: readonly AutoCompactRule[],
@@ -111,7 +116,7 @@ export function resumeRegistryRules(
       && prior.value === rule.value
       && prior.unit === rule.unit
       && prior.cron === rule.cron;
-    const keep = unchanged && prior.nextAt !== null && prior.nextAt > now;
+    const keep = rule.enabled && unchanged && prior.nextAt !== null && (rule.type === "idle" || prior.nextAt > now);
     return { ...rule, nextAt: keep ? prior.nextAt : advanceNextAt(rule, now) };
   });
 }

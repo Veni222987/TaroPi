@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { getRegistryDirectory } from "./registry.ts";
+import { getAgentConfigDirectory, getRegistryDirectory } from "./registry.ts";
 
 export const SCANNER_CRON_MARKER = "# taropi:auto-compact-scanner";
 
@@ -39,7 +39,7 @@ export function buildScannerCronLine(overrides: { node?: string; scanner?: strin
   const node = overrides.node ?? getCronNodePath();
   const scanner = overrides.scanner ?? getScannerPath();
   const log = overrides.log ?? getScannerLogPath();
-  return `* * * * * mkdir -p "${getRegistryDirectory()}" && "${node}" "${scanner}" >> "${log}" 2>&1 ${SCANNER_CRON_MARKER}`;
+  return `* * * * * mkdir -p "${getRegistryDirectory()}" && PI_CODING_AGENT_DIR="${getAgentConfigDirectory()}" "${node}" "${scanner}" >> "${log}" 2>&1 ${SCANNER_CRON_MARKER}`;
 }
 
 // ensureScannerCron 保证 crontab 中存在且仅存在一条最新的扫描条目。
@@ -117,6 +117,7 @@ function runCrontab(args: string[], input = ""): Promise<string> {
       stderr += chunk;
     });
     child.on("error", reject);
+    child.stdin.on("error", reject);
     child.on("close", (code) => {
       if (code === 0) {
         resolve(stdout);

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionLiveness } from "./liveness.ts";
 import { OfflineCompactSync, type OfflineSyncHost } from "./offline.ts";
-import { listRegistryEntries, readRegistryEntry } from "./registry.ts";
+import { listRegistryEntries, readRegistryEntry, writeRegistryEntry } from "./registry.ts";
 import type { AutoCompactRule } from "./types.ts";
 
 const now = new Date(2026, 10, 5, 12, 0, 0).getTime();
@@ -13,6 +13,7 @@ const idle: AutoCompactRule = { id: "i", enabled: true, type: "idle", value: 1, 
 
 let agentDir: string;
 let livenessDir: string;
+const activeSyncs: OfflineCompactSync[] = [];
 
 beforeEach(async () => {
   agentDir = await mkdtemp(join(tmpdir(), "taropi-offline-agent-"));
@@ -21,6 +22,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  await Promise.all(activeSyncs.splice(0).map((instance) => instance.stop()));
   vi.unstubAllEnvs();
   await rm(agentDir, { recursive: true, force: true });
   await rm(livenessDir, { recursive: true, force: true });
@@ -47,6 +49,7 @@ function sync(warn = vi.fn()) {
     warn,
     now: () => now,
   });
+  activeSyncs.push(instance);
   return { instance, ensureCron, warn, liveness };
 }
 
@@ -59,6 +62,7 @@ describe("离线同步", () => {
     expect(entry?.sessionFile).toBe("/sessions/a.jsonl");
     expect(entry?.rules.find((rule) => rule.id === "e")?.nextAt).toBe(now + 30 * 60_000);
     expect(entry?.rules.find((rule) => rule.id === "i")?.nextAt).toBeNull();
+    expect(entry?.lastActiveAt).toBeUndefined();
     expect(ensureCron).toHaveBeenCalled();
   });
 
@@ -91,6 +95,30 @@ describe("离线同步", () => {
     expect(advanced?.rules.find((rule) => rule.id === "i")?.nextAt).toBeNull();
   });
 
+  it.each([-1, 60_000])("重开保留原到期时间（相对当前 %sms），clone 只继承规则", async (offset) => {
+    const { instance } = sync();
+    const lastActiveAt = now + offset - 3_600_000;
+    const persisted = [{ ...idle, nextAt: now + offset }];
+    await writeRegistryEntry({ version: 1, sessionId: "sess-1", cwd: "/work/a", updatedAt: lastActiveAt, lastActiveAt, rules: persisted });
+    expect(await instance.start([idle], host())).toEqual(persisted);
+    expect((await readRegistryEntry("sess-1"))?.lastActiveAt).toBe(lastActiveAt);
+    expect(await instance.start([idle], host("clone"))).toEqual([{ ...idle, nextAt: null }]);
+    expect((await readRegistryEntry("sess-1"))?.rules).toEqual(persisted);
+  });
+
+  it("串行写入捕获目标与真实结束时间，不串到下一个会话", async () => {
+    const { instance } = sync();
+    const start = instance.start([every, idle], host());
+    const armed = instance.recordActivity(host(), now - 10_000);
+    const clone = instance.start([idle], host("clone"));
+    await Promise.all([start, armed, clone]);
+    expect((await readRegistryEntry("sess-1"))?.rules[1]?.nextAt).toBe(now - 10_000 + 3_600_000);
+    expect((await readRegistryEntry("clone"))?.rules[0]?.nextAt).toBeNull();
+    await instance.recordBusy(host());
+    expect((await readRegistryEntry("sess-1"))?.rules.map((rule) => rule.nextAt)).toEqual([now + 30 * 60_000, null]);
+    expect((await readRegistryEntry("sess-1"))?.lastActiveAt).toBe(now - 10_000);
+  });
+
   it("没有注册表条目时活动与压缩不报错也不创建", async () => {
     const { instance, warn } = sync();
     await instance.recordActivity(host());
@@ -107,8 +135,9 @@ describe("离线同步", () => {
       warn,
       now: () => now,
     });
+    activeSyncs.push(instance);
     await instance.start([every], host());
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("crontab: not found"));
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.stringContaining("crontab: not found")));
     expect(await readRegistryEntry("sess-1")).toBeDefined();
   });
 

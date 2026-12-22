@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { claimSessionForScanner, isOfflineCompacting } from "./ownership.ts";
 import { buildRegistryRules, getRegistryDirectory, readRegistryEntry, writeRegistryEntry, type RegistryEntry } from "./registry.ts";
 import { acquireScannerLock, compactSessionOffline, planDueEntries, runScannerOnce } from "./scanner.ts";
 import type { AutoCompactRule } from "./types.ts";
@@ -40,7 +41,7 @@ function entry(sessionId: string, dueOffset: number, rules: AutoCompactRule[] = 
 interface FakeChild extends EventEmitter {
   stdout: EventEmitter & { setEncoding: (encoding: string) => void };
   stderr: EventEmitter & { setEncoding: (encoding: string) => void };
-  stdin: { write: (chunk: string) => void; end: () => void };
+  stdin: EventEmitter & { write: (chunk: string) => void; end: () => void };
   kill: ReturnType<typeof vi.fn>;
 }
 
@@ -48,7 +49,7 @@ function fakeChild(): FakeChild {
   const child = new EventEmitter() as FakeChild;
   child.stdout = Object.assign(new EventEmitter(), { setEncoding: () => undefined });
   child.stderr = Object.assign(new EventEmitter(), { setEncoding: () => undefined });
-  child.stdin = { write: vi.fn(), end: vi.fn() };
+  child.stdin = Object.assign(new EventEmitter(), { write: vi.fn(), end: vi.fn() });
   child.kill = vi.fn();
   return child;
 }
@@ -74,10 +75,17 @@ describe("拉起离线压缩", () => {
     vi.mocked(spawn).mockReturnValue(child as never);
     const promise = compactSessionOffline({ sessionId: "sess-1", cwd: "/work/a", dueAt: now }, { piBinary: "/fake/pi" });
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(spawn).toHaveBeenCalledWith("/fake/pi", ["--session", "sess-1", "--mode", "rpc"], { cwd: "/work/a", stdio: ["pipe", "pipe", "pipe"] });
+    expect(spawn).toHaveBeenCalledWith("/fake/pi", ["--session", "sess-1", "--mode", "rpc"], {
+      cwd: "/work/a", stdio: ["pipe", "pipe", "pipe"], env: expect.objectContaining({ TAROPI_OFFLINE_COMPACT_RUNNER: "1" }),
+    });
     expect(child.stdin.write).toHaveBeenCalledWith(`${JSON.stringify({ type: "compact" })}\n`);
     expect(child.stdin.end).not.toHaveBeenCalled();
+    const exited = vi.fn();
+    void promise.then(exited);
     child.stdout.emit("data", `${JSON.stringify({ type: "response", command: "compact", success: true })}\n`);
+    await Promise.resolve();
+    expect(exited).not.toHaveBeenCalled();
+    child.emit("close", 0);
     await expect(promise).resolves.toEqual({ sessionId: "sess-1", status: "compacted" });
     expect(child.stdin.end).toHaveBeenCalled();
   });
@@ -88,6 +96,7 @@ describe("拉起离线压缩", () => {
     const first = compactSessionOffline({ sessionId: "sess-1", cwd: "/work/a", dueAt: now });
     await new Promise((resolve) => setTimeout(resolve, 0));
     failing.stdout.emit("data", `${JSON.stringify({ type: "response", command: "compact", success: false, error: "Nothing to compact" })}\n`);
+    failing.emit("close", 0);
     await expect(first).resolves.toEqual({ sessionId: "sess-1", status: "failed", message: "Nothing to compact" });
 
     const crashed = fakeChild();
@@ -104,8 +113,11 @@ describe("拉起离线压缩", () => {
     vi.mocked(spawn).mockReturnValue(child as never);
     const promise = compactSessionOffline({ sessionId: "sess-1", cwd: "/work/a", dueAt: now }, { timeoutMs: 1_000 });
     await vi.advanceTimersByTimeAsync(1_000);
-    await expect(promise).resolves.toMatchObject({ status: "timeout" });
     expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+    child.emit("close", null);
+    await expect(promise).resolves.toMatchObject({ status: "timeout" });
     vi.useRealTimers();
   });
 });
@@ -123,6 +135,22 @@ describe("扫描一轮", () => {
     expect(logs.some((line) => line.includes("due compacted"))).toBe(true);
   });
 
+  it("占用同一会话是原子的，并保留到 RPC 结束", async () => {
+    await writeRegistryEntry(entry("due", -1_000));
+    const spawnCompact = vi.fn(async () => {
+      expect(await isOfflineCompacting("due")).toBe(true);
+      expect(await claimSessionForScanner("due")).toBeUndefined();
+      return { sessionId: "due", status: "compacted" as const };
+    });
+    await runScannerOnce({ now, activeSessionIds: new Set(), spawnCompact });
+    expect(spawnCompact).toHaveBeenCalledOnce();
+    expect(await isOfflineCompacting("due")).toBe(false);
+
+    const claims = await Promise.all([claimSessionForScanner("due"), claimSessionForScanner("due")]);
+    expect(claims.filter(Boolean)).toHaveLength(1);
+    await Promise.all(claims.map((claim) => claim?.()));
+  });
+
   it("活跃会话被跳过，失败的条目也推进到下一周期", async () => {
     await writeRegistryEntry(entry("busy", -1_000));
     await writeRegistryEntry(entry("broken", -2_000));
@@ -133,6 +161,19 @@ describe("扫描一轮", () => {
     expect(second.map((item) => item.sessionId)).toEqual(["busy"]);
     const third = await runScannerOnce({ now, activeSessionIds: new Set(), spawnCompact });
     expect(third).toEqual([]);
+  });
+
+  it("离线队列逐个重查归属，已经重开的会话不再拉起 RPC", async () => {
+    await writeRegistryEntry(entry("first", -2_000));
+    await writeRegistryEntry(entry("reopened", -1_000));
+    const active = new Set<string>();
+    const spawnCompact = vi.fn(async (candidate: { sessionId: string }) => {
+      active.add("reopened");
+      return { sessionId: candidate.sessionId, status: "compacted" as const };
+    });
+    const results = await runScannerOnce({ now, readActive: async () => active, spawnCompact });
+    expect(results).toEqual([{ sessionId: "first", status: "compacted" }]);
+    expect((await readRegistryEntry("reopened"))?.rules[0]?.nextAt).toBe(now - 1_000);
   });
 
   it("成功压缩后也推进下一次时间，不会每分钟重复拉起", async () => {

@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isProcessAlive, readActiveSessionIds } from "./liveness.ts";
+import { claimSessionForScanner } from "./ownership.ts";
 import {
   advanceRegistryRules,
   getRegistryDirectory,
@@ -18,6 +19,7 @@ import {
   writeRegistryEntry,
   type RegistryEntry,
 } from "./registry.ts";
+import { offlineCompactEnvironment } from "./types.ts";
 
 export const COMPACT_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -38,6 +40,7 @@ export interface OfflineCompactResult {
 export interface ScannerDeps {
   now?: number;
   activeSessionIds?: ReadonlySet<string>;
+  readActive?: () => Promise<ReadonlySet<string>>;
   spawnCompact?: (candidate: ScannerCandidate) => Promise<OfflineCompactResult>;
   log?: (message: string) => void;
 }
@@ -80,18 +83,21 @@ export async function compactSessionOffline(
   return new Promise((resolve) => {
     const child = spawn(binary, ["--session", sessionTarget, "--mode", "rpc"], {
       cwd: candidate.cwd,
+      env: offlineCompactEnvironment(),
       stdio: ["pipe", "pipe", "pipe"],
     });
     let buffer = "";
-    let settled = false;
+    let outcome: OfflineCompactResult | undefined;
+    let forceKill: ReturnType<typeof setTimeout> | undefined;
     const stderrChunks: string[] = [];
     const finish = (result: OfflineCompactResult) => {
-      if (settled) return;
-      settled = true;
+      if (outcome) return;
+      outcome = result;
       clearTimeout(timer);
       child.stdin.end();
       child.kill("SIGTERM");
-      resolve(result);
+      forceKill = setTimeout(() => child.kill("SIGKILL"), 5_000);
+      forceKill.unref?.();
     };
     const timer = setTimeout(() => {
       finish({ sessionId: candidate.sessionId, status: "timeout", message: `超过 ${timeoutMs}ms 未完成` });
@@ -119,10 +125,15 @@ export async function compactSessionOffline(
     child.on("error", (error) => {
       finish({ sessionId: candidate.sessionId, status: "failed", message: error.message });
     });
+    child.stdin.on("error", (error) => {
+      finish({ sessionId: candidate.sessionId, status: "failed", message: error.message });
+    });
     child.on("close", (code) => {
-      if (settled) return;
+      clearTimeout(timer);
+      if (forceKill) clearTimeout(forceKill);
       const message = stderrChunks.join("").trim() || `pi 退出码 ${code}`;
-      finish({ sessionId: candidate.sessionId, status: "failed", message });
+      // RPC 退出后扫描器才能释放会话占用；发送 SIGTERM 并不等于已经退出。
+      resolve(outcome ?? { sessionId: candidate.sessionId, status: "failed", message });
     });
     // 保持 stdin 打开直到拿到结果：Pi 以关闭 stdin 作为有序退出信号，提前关闭会中断压缩。
     child.stdin.write(`${JSON.stringify({ type: "compact" })}\n`);
@@ -135,8 +146,8 @@ export async function runScannerOnce(deps: ScannerDeps = {}): Promise<OfflineCom
   const log = deps.log ?? (() => undefined);
   await pruneRegistryEntries((entry) => keepEntry(entry));
   const entries = await listRegistryEntries();
-  const active = deps.activeSessionIds ?? await readActiveSessionIds();
-  const candidates = planDueEntries(entries, now, active);
+  const readActive = deps.readActive ?? (deps.activeSessionIds ? async () => deps.activeSessionIds! : readActiveSessionIds);
+  const candidates = planDueEntries(entries, now, await readActive());
   if (candidates.length === 0) {
     log(`[${new Date(now).toISOString()}] 没有到期的离线会话`);
     return [];
@@ -144,11 +155,21 @@ export async function runScannerOnce(deps: ScannerDeps = {}): Promise<OfflineCom
   const spawnCompact = deps.spawnCompact ?? ((candidate) => compactSessionOffline(candidate));
   const results: OfflineCompactResult[] = [];
   for (const candidate of candidates) {
-    const result = await spawnCompact(candidate);
-    results.push(result);
-    log(`[${new Date().toISOString()}] ${candidate.sessionId} ${result.status}${result.message ? `: ${result.message}` : ""}`);
-    // 无论成败都推进到下一周期：拉起会话可能未加载扩展，扫描器必须自己避免重复拉起。
-    await advanceEntry(candidate.sessionId, Date.now());
+    const release = await claimSessionForScanner(candidate.sessionId);
+    if (!release) continue;
+    try {
+      // 先声明离线占用，再重查计划和心跳，避免与同时重开的 Pi 各自认为无人执行。
+      const latest = await readRegistryEntry(candidate.sessionId);
+      if (!latest || !keepEntry(latest)) continue;
+      const [due] = planDueEntries([latest], deps.now ?? Date.now(), await readActive());
+      if (!due) continue;
+      const result = await spawnCompact(due);
+      results.push(result);
+      log(`[${new Date().toISOString()}] ${due.sessionId} ${result.status}${result.message ? `: ${result.message}` : ""}`);
+      if (result.status !== "skipped") await advanceEntry(latest, Date.now(), result);
+    } finally {
+      await release();
+    }
   }
   return results;
 }
@@ -161,12 +182,15 @@ function keepEntry(entry: RegistryEntry): boolean {
 }
 
 // advanceEntry 把启用规则推进到下一周期，避免同一会话每分钟重复拉起。
-async function advanceEntry(sessionId: string, now: number): Promise<void> {
-  const entry = await readRegistryEntry(sessionId);
-  if (!entry) return;
-  const rules = advanceRegistryRules(entry.rules, now);
+async function advanceEntry(previous: RegistryEntry, now: number, result: OfflineCompactResult): Promise<void> {
+  const entry = await readRegistryEntry(previous.sessionId);
+  // RPC 执行期间若已有在线进程更新状态，不覆盖它的倒计时。
+  if (!entry || JSON.stringify(entry) !== JSON.stringify(previous)) return;
+  const idleConsumed = result.status === "compacted" || /Already compacted|Nothing to compact/i.test(result.message ?? "");
+  const advanced = advanceRegistryRules(entry.rules, now);
+  const rules = advanced.map((rule, index) => rule.type === "idle" && !idleConsumed ? entry.rules[index]! : rule);
   if (rules.every((rule) => rule.nextAt === null)) {
-    await removeRegistryEntry(sessionId);
+    await removeRegistryEntry(entry.sessionId);
     return;
   }
   await writeRegistryEntry({ ...entry, rules, updatedAt: now });

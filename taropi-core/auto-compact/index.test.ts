@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { hudTheme } from "taropi-hud/theme";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerAutoCompact } from "./index.ts";
-import { readRegistryEntry } from "./registry.ts";
+import { readActiveSessionIds } from "./liveness.ts";
+import { claimSessionForScanner } from "./ownership.ts";
+import { readRegistryEntry, writeRegistryEntry } from "./registry.ts";
 import { AUTO_COMPACT_ENTRY } from "./types.ts";
 
 const hud = vi.hoisted(() => {
@@ -85,6 +87,7 @@ function setup() {
     isIdle: () => true,
     hasPendingMessages: () => false,
     compact: vi.fn(),
+    shutdown: vi.fn(),
     sessionManager: {
       getBranch: () => [],
       getSessionId: () => "sess-1",
@@ -92,11 +95,13 @@ function setup() {
       getSessionFile: () => "/sessions/a.jsonl",
     },
   } as unknown as ExtensionCommandContext;
+  onShutdown.push(async () => { await hooks.get("session_shutdown")?.({}, ctx); });
   return { hooks, command: commands.get("auto-compact")!, cronCommand: commands.get("auto-compact-cron")!, appendEntry, notify, custom, ctx, client, api };
 }
 
 let agentDir: string;
 let runtimeDir: string;
+const onShutdown: (() => Promise<void>)[] = [];
 
 beforeEach(async () => {
   agentDir = await mkdtemp(join(tmpdir(), "taropi-index-agent-"));
@@ -106,8 +111,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  await Promise.all(onShutdown.splice(0).map((shutdown) => shutdown()));
   vi.useRealTimers();
-  await new Promise((resolve) => setTimeout(resolve, 40));
   vi.unstubAllEnvs();
   await rm(agentDir, { recursive: true, force: true });
   await rm(runtimeDir, { recursive: true, force: true });
@@ -188,7 +193,7 @@ describe("/auto-compact 注册", () => {
     await harness.command("", { ...harness.ctx, mode: "print" } as ExtensionCommandContext);
     const before = harness.hooks.get("session_before_compact")!;
     await before({ signal: new AbortController().signal }, harness.ctx);
-    expect(compactUsingCuprum).toHaveBeenCalledOnce();
+    expect(compactUsingCuprum).toHaveBeenCalledWith(expect.objectContaining({ signal: expect.any(AbortSignal) }), harness.ctx);
     harness.hooks.get("session_shutdown")!({}, harness.ctx);
     expect(harness.ctx.compact).not.toHaveBeenCalled();
   });
@@ -221,6 +226,76 @@ describe("/auto-compact 注册", () => {
     await harness.command("clear", harness.ctx);
     await vi.waitFor(async () => expect(await readRegistryEntry("sess-1")).toBeUndefined());
     harness.hooks.get("session_shutdown")!({}, harness.ctx);
+  });
+
+  it("对话结束→关闭→重开→reload，按原截止时间压缩并清除倒计时", async () => {
+    vi.useFakeTimers();
+    const rule = { id: "idle", enabled: true, type: "idle", value: 30, unit: "m" };
+    const entries = [{ type: "custom", customType: AUTO_COMPACT_ENTRY, data: { rules: [rule] } }] as never;
+    const first = setup();
+    first.ctx.sessionManager.getBranch = () => entries;
+    await first.hooks.get("session_start")!({ reason: "startup" }, first.ctx);
+    await first.hooks.get("agent_start")!({}, first.ctx);
+    expect((await readRegistryEntry("sess-1"))?.rules[0]?.nextAt).toBeNull();
+    const settledAt = Date.now();
+    await first.hooks.get("agent_settled")!({}, first.ctx);
+    const dueAt = settledAt + 30 * 60_000;
+    expect((await readRegistryEntry("sess-1"))?.rules[0]?.nextAt).toBe(dueAt);
+    await first.hooks.get("session_shutdown")!({ reason: "quit" }, first.ctx);
+    expect((await readActiveSessionIds()).has("sess-1")).toBe(false);
+
+    const resumed = setup();
+    resumed.ctx.sessionManager.getBranch = () => entries;
+    vi.setSystemTime(dueAt - 14 * 60_000);
+    await resumed.hooks.get("session_start")!({ reason: "resume" }, resumed.ctx);
+    expect((await readActiveSessionIds()).has("sess-1")).toBe(true);
+    vi.advanceTimersByTime(14 * 60_000 - 1);
+    expect(resumed.ctx.compact).not.toHaveBeenCalled();
+    await resumed.hooks.get("session_shutdown")!({ reason: "reload" }, resumed.ctx);
+
+    vi.setSystemTime(dueAt + 1);
+    await resumed.hooks.get("session_start")!({ reason: "reload" }, resumed.ctx);
+    expect(await readRegistryEntry("sess-1")).toMatchObject({ lastActiveAt: settledAt, rules: [{ ...rule, nextAt: dueAt }] });
+    vi.advanceTimersByTime(1);
+    expect(resumed.ctx.compact).toHaveBeenCalledOnce();
+    await resumed.hooks.get("session_compact")!({}, resumed.ctx);
+    expect((await readRegistryEntry("sess-1"))?.rules[0]?.nextAt).toBeNull();
+  });
+
+  it("离线扫描先取得归属时，打开请求不再压缩或接受对话", async () => {
+    const harness = setup();
+    const release = await claimSessionForScanner("sess-1");
+    expect(release).toBeTypeOf("function");
+    try {
+      await harness.hooks.get("session_start")!({}, harness.ctx);
+      expect(harness.ctx.shutdown).toHaveBeenCalledOnce();
+      expect(harness.notify).toHaveBeenCalledWith(expect.stringContaining("正在离线压缩"), "warning");
+      expect(harness.hooks.get("input")!({}, harness.ctx)).toEqual({ action: "handled" });
+      expect(harness.ctx.compact).not.toHaveBeenCalled();
+      expect(await readRegistryEntry("sess-1")).toBeUndefined();
+    } finally {
+      await release?.();
+    }
+  });
+
+  it("离线 RPC 不恢复倒计时或写心跳，保留铜牌压缩钩子", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("TAROPI_OFFLINE_COMPACT_RUNNER", "1");
+    const { compactUsingCuprum } = await import("./compactor.ts");
+    const harness = setup();
+    harness.ctx.mode = "rpc";
+    const rules = [{ id: "idle", enabled: true, type: "idle" as const, value: 1, unit: "m" as const, nextAt: Date.now() - 1 }];
+    await writeRegistryEntry({ version: 1, sessionId: "sess-1", cwd: "/work/a", updatedAt: Date.now(), rules });
+    harness.ctx.sessionManager.getBranch = () => [{ type: "custom", customType: AUTO_COMPACT_ENTRY, data: { rules } }] as never;
+    await harness.hooks.get("session_start")!({}, harness.ctx);
+    vi.advanceTimersByTime(60_000);
+    expect(harness.ctx.compact).not.toHaveBeenCalled();
+    expect(await readActiveSessionIds()).toEqual(new Set());
+    const event = { signal: new AbortController().signal };
+    expect(await harness.hooks.get("session_before_compact")!(event, harness.ctx)).toEqual({ compaction: { summary: "cu" } });
+    expect(compactUsingCuprum).toHaveBeenCalledWith(event, harness.ctx);
+    await harness.hooks.get("session_compact")!({}, harness.ctx);
+    expect((await readRegistryEntry("sess-1"))?.rules).toEqual(rules);
   });
 
   it("/auto-compact-cron 显示状态并支持 remove", async () => {

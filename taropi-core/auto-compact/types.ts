@@ -2,6 +2,18 @@
 
 export const AUTO_COMPACT_ENTRY = "taropi:auto-compact";
 
+const OFFLINE_RUNNER_ENV = "TAROPI_OFFLINE_COMPACT_RUNNER";
+
+// isOfflineCompactRunner 判断当前 RPC 是否由离线扫描器拉起。
+export function isOfflineCompactRunner(mode: string): boolean {
+  return mode === "rpc" && process.env[OFFLINE_RUNNER_ENV] === "1";
+}
+
+// offlineCompactEnvironment 标记专用于一轮离线压缩的 RPC 子进程。
+export function offlineCompactEnvironment(): NodeJS.ProcessEnv {
+  return { ...process.env, [OFFLINE_RUNNER_ENV]: "1" };
+}
+
 export type AutoCompactType = "every" | "idle" | "cron";
 export type TimeUnit = "s" | "m" | "h";
 

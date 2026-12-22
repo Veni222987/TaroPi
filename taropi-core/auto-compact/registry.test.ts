@@ -7,6 +7,7 @@ import {
   advanceRegistryRules,
   armRegistryRules,
   buildRegistryRules,
+  disarmIdleRules,
   getRegistryDirectory,
   hasEnabledRules,
   listRegistryEntries,
@@ -121,6 +122,13 @@ describe("下一次压缩时间", () => {
     expect(resumeRegistryRules(previous, [{ ...every, value: 10 }], now)[0]?.nextAt).toBe(now + 10 * 60_000);
   });
 
+  it.each([-1, 0, 1])("恢复未变更的闲置到期时间（相对当前 %sms）", (offset) => {
+    const previous = [{ ...idle, nextAt: now + offset }];
+    expect(resumeRegistryRules(previous, [idle], now)[0]?.nextAt).toBe(now + offset);
+    expect(resumeRegistryRules(previous, [{ ...idle, value: 2 }], now)[0]?.nextAt).toBeNull();
+    expect(resumeRegistryRules(previous, [{ ...idle, enabled: false }], now)[0]?.nextAt).toBeNull();
+  });
+
   it("活动后只重新武装闲置策略，压缩后整体推进", () => {
     const rules = buildRegistryRules([every, idle, cron], now);
     const armed = armRegistryRules(rules, now + 5_000);
@@ -128,7 +136,8 @@ describe("下一次压缩时间", () => {
     expect(armed.find((rule) => rule.id === "e")?.nextAt).toBe(now + 30 * 60_000);
     expect(armed.find((rule) => rule.id === "c")?.nextAt).toBe(rules.find((rule) => rule.id === "c")?.nextAt);
 
-    const advanced = advanceRegistryRules(rules, now + 60_000);
+    expect(disarmIdleRules(armed)).toEqual(rules);
+    const advanced = advanceRegistryRules(armed, now + 60_000);
     expect(advanced.find((rule) => rule.id === "e")?.nextAt).toBe(now + 60_000 + 30 * 60_000);
     expect(advanced.find((rule) => rule.id === "i")?.nextAt).toBeNull();
   });

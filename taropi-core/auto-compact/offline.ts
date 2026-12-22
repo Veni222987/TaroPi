@@ -1,9 +1,11 @@
 // 把会话策略同步到离线注册表，并维护心跳与 cron 任务。
 import { ensureScannerCron, hasScannerCron, removeScannerCron, type CrontabResult } from "./crontab.ts";
 import { SessionLiveness } from "./liveness.ts";
+import { isOfflineCompacting } from "./ownership.ts";
 import {
   advanceRegistryRules,
   armRegistryRules,
+  disarmIdleRules,
   hasEnabledRules,
   listRegistryEntries,
   readRegistryEntry,
@@ -11,6 +13,7 @@ import {
   resumeRegistryRules,
   writeRegistryEntry,
   type RegistryEntry,
+  type RegistryRule,
 } from "./registry.ts";
 import type { AutoCompactRule } from "./types.ts";
 
@@ -46,7 +49,6 @@ export class OfflineCompactSync {
   private readonly warn: (message: string) => void;
   private readonly now: () => number;
   private queue: Promise<void> = Promise.resolve();
-  private target: { sessionId: string; cwd: string; name?: string; sessionFile?: string } | undefined;
 
   constructor(deps: OfflineSyncDeps = {}) {
     this.liveness = deps.liveness ?? new SessionLiveness();
@@ -57,55 +59,53 @@ export class OfflineCompactSync {
     this.now = deps.now ?? Date.now;
   }
 
-  // start 在会话启动时开始心跳，并把当前生效的策略写入注册表。
-  start(rules: readonly AutoCompactRule[], ctx: OfflineSyncHost): Promise<void> {
+  // start 先发布在线心跳，再检查离线压缩归属；undefined 表示离线方已经接手。
+  async start(rules: readonly AutoCompactRule[], ctx: OfflineSyncHost): Promise<RegistryRule[] | undefined> {
     const target = readTarget(ctx);
-    this.target = target;
-    if (!target) return Promise.resolve();
-    this.liveness.start(target.sessionId);
-    return this.syncRules(rules);
-  }
-
-  // save 在策略保存后重建条目；全部停用时删除条目。
-  save(rules: readonly AutoCompactRule[], ctx: OfflineSyncHost): Promise<void> {
-    this.target = readTarget(ctx);
-    return this.syncRules(rules);
-  }
-
-  // recordActivity 在会话活动后重新武装闲置策略，并刷新会话名与目录。
-  recordActivity(ctx: OfflineSyncHost): Promise<void> {
-    this.target = readTarget(ctx);
-    return this.enqueue(async () => {
-      const target = this.target;
-      if (!target) return;
-      const entry = await readRegistryEntry(target.sessionId);
-      if (!entry || !hasEnabledRules(entry.rules)) return;
-      const now = this.now();
-      const updated: RegistryEntry = { ...entry, cwd: target.cwd, updatedAt: now, lastActiveAt: now, rules: armRegistryRules(entry.rules, now) };
-      if (target.name) updated.name = target.name;
-      if (target.sessionFile) updated.sessionFile = target.sessionFile;
-      await writeRegistryEntry(updated);
+    if (!target) return [];
+    const ownership = this.liveness.start(target.sessionId).then(async () => !await isOfflineCompacting(target.sessionId)).catch((error: unknown) => {
+      this.warn(`无法确认自动压缩归属：${error instanceof Error ? error.message : String(error)}`);
+      return false;
     });
+    const restored = this.syncRules(rules, target, ownership);
+    return await ownership ? restored : undefined;
   }
 
-  // recordCompacted 在压缩完成后推进下一次压缩时间。
+  // save 在策略保存后同步注册表；全部停用时删除条目。
+  async save(rules: readonly AutoCompactRule[], ctx: OfflineSyncHost): Promise<void> {
+    await this.syncRules(rules, readTarget(ctx));
+  }
+
+  // recordBusy 在新一轮对话开始时清掉上一轮的闲置倒计时。
+  recordBusy(ctx: OfflineSyncHost): Promise<void> {
+    return this.update(ctx, (entry) => entry.rules.some((rule) => rule.type === "idle" && rule.nextAt !== null)
+      ? { ...entry, updatedAt: this.now(), rules: disarmIdleRules(entry.rules) }
+      : undefined);
+  }
+
+  // recordActivity 在整轮对话结束后按同一时间戳重设闲置倒计时。
+  recordActivity(ctx: OfflineSyncHost, settledAt = this.now()): Promise<void> {
+    return this.update(ctx, (entry, target) => ({
+      ...entry,
+      ...target,
+      updatedAt: settledAt,
+      lastActiveAt: settledAt,
+      rules: armRegistryRules(entry.rules, settledAt),
+    }));
+  }
+
+  // recordCompacted 在压缩完成后推进周期规则并清掉闲置倒计时。
   recordCompacted(ctx: OfflineSyncHost): Promise<void> {
-    this.target = readTarget(ctx);
-    return this.enqueue(async () => {
-      const target = this.target;
-      if (!target) return;
-      const entry = await readRegistryEntry(target.sessionId);
-      if (!entry || !hasEnabledRules(entry.rules)) return;
+    return this.update(ctx, (entry) => {
       const now = this.now();
-      await writeRegistryEntry({ ...entry, updatedAt: now, rules: advanceRegistryRules(entry.rules, now) });
-      await this.ensureCronSafely();
+      return { ...entry, updatedAt: now, rules: advanceRegistryRules(entry.rules, now) };
     });
   }
 
-  // stop 停止心跳；注册表保留给离线扫描。
-  stop(): Promise<void> {
-    this.liveness.stop();
-    return this.enqueue(async () => undefined);
+  // stop 在状态落盘后停止心跳；重载时保留最后一次心跳，交给同进程的新实例刷新。
+  async stop(keepHeartbeat = false): Promise<void> {
+    await this.queue;
+    await this.liveness.stop(keepHeartbeat);
   }
 
   // status 返回 cron 安装状态与注册表中的会话列表。
@@ -124,39 +124,48 @@ export class OfflineCompactSync {
     return result;
   }
 
-  private syncRules(rules: readonly AutoCompactRule[]): Promise<void> {
-    return this.enqueue(async () => {
-      const target = this.target;
-      if (!target) return;
+  private syncRules(rules: readonly AutoCompactRule[], target: SessionTarget | undefined, ownership?: Promise<boolean>): Promise<RegistryRule[]> {
+    const synced = this.enqueue(async () => {
+      if (!target || (ownership && !await ownership)) return [];
       if (!hasEnabledRules(rules)) {
         await removeRegistryEntry(target.sessionId);
-        return;
+        return [];
       }
       const previous = await readRegistryEntry(target.sessionId);
       const now = this.now();
       const entry: RegistryEntry = {
         version: 1,
-        sessionId: target.sessionId,
-        cwd: target.cwd,
+        ...target,
         updatedAt: now,
-        lastActiveAt: now,
+        lastActiveAt: previous?.lastActiveAt,
         rules: resumeRegistryRules(previous?.rules, rules, now),
       };
-      if (target.name) entry.name = target.name;
-      if (target.sessionFile) entry.sessionFile = target.sessionFile;
       await writeRegistryEntry(entry);
-      await this.ensureCronSafely();
+      return entry.rules;
+    }, []);
+    return synced.then((rules) => {
+      if (rules.length > 0) void this.ensureCronSafely();
+      return rules;
     });
   }
 
-  private enqueue(task: () => Promise<void>): Promise<void> {
-    const next = this.queue
-      .catch(() => undefined)
-      .then(() => task())
-      .catch((error: unknown) => {
-        this.warn(`离线压缩状态写入失败：${error instanceof Error ? error.message : String(error)}`);
-      });
-    this.queue = next;
+  private update(ctx: OfflineSyncHost, change: (entry: RegistryEntry, target: SessionTarget) => RegistryEntry | undefined): Promise<void> {
+    const target = readTarget(ctx);
+    return this.enqueue(async () => {
+      if (!target) return;
+      const entry = await readRegistryEntry(target.sessionId);
+      if (!entry || !hasEnabledRules(entry.rules)) return;
+      const next = change(entry, target);
+      if (next) await writeRegistryEntry(next);
+    }, undefined);
+  }
+
+  private enqueue<T>(task: () => Promise<T>, fallback: T): Promise<T> {
+    const next = this.queue.then(task).catch((error: unknown) => {
+      this.warn(`离线压缩状态写入失败：${error instanceof Error ? error.message : String(error)}`);
+      return fallback;
+    });
+    this.queue = next.then(() => undefined);
     return next;
   }
 
@@ -169,7 +178,9 @@ export class OfflineCompactSync {
   }
 }
 
-function readTarget(ctx: OfflineSyncHost): { sessionId: string; cwd: string; name?: string; sessionFile?: string } | undefined {
+type SessionTarget = Pick<RegistryEntry, "sessionId" | "cwd" | "name" | "sessionFile">;
+
+function readTarget(ctx: OfflineSyncHost): SessionTarget | undefined {
   const sessionId = ctx.sessionManager.getSessionId();
   const cwd = ctx.sessionManager.getCwd();
   if (!sessionId || !cwd) return undefined;

@@ -99,18 +99,18 @@ You are an expert coding assistant operating inside pi, a coding agent harness. 
 
 `/auto-compact` 打开策略面板，支持三种策略：`every`（每隔固定时长）、`idle`（闲置固定时长后）、`cron`（5 段表达式）；`/auto-compact status` 查看、`/auto-compact clear` 清空。策略随会话记录保存在当前分支上，压缩请求统一交给铜牌模型（Cu），未配置时回退到会话模型。摘要正文固定要求使用简体中文，英文标题结构、代码、命令、路径与专有名词保持原文，避免英文摘要长期留在上下文里带偏后续对话语言。
 
-会话一旦保存或恢复到启用策略，就会把“下一次压缩时间”写入全局注册表，并幂等安装一条每分钟执行的系统 crontab（行尾标记 `# taropi:auto-compact-scanner`）：
+保存或恢复启用策略时会同步全局注册表，并幂等安装每分钟执行的系统 crontab（行尾标记 `# taropi:auto-compact-scanner`）。`idle` 在一轮对话结束时记录 `nextAt = 结束时间 + 闲置间隔`；聚焦、重开和 `/reload` 不重置倒计时。重开时未到期就继续等剩余时间，已到期就等 Pi 空闲后补压一次；成功后清空本轮倒计时。`/clone` 只继承规则，新会话从下一轮对话结束开始计时。
 
 | 项 | 位置 |
 |------|------|
 | 注册表 | `~/.pi/agent/taropi/auto-compact/sessions/<sessionId>.json` |
-| 会话心跳 | `$XDG_RUNTIME_DIR/taropi-liveness/<sessionId>.json` |
+| 会话心跳 | `~/.pi/agent/taropi/auto-compact/liveness/<sessionId>.json` |
 | 扫描锁 | `~/.pi/agent/taropi/auto-compact/scanner.lock` |
 | 扫描日志 | `~/.pi/agent/taropi/auto-compact/scanner.log` |
 
-扫描器（`auto-compact/scanner.ts`）纯规则判断，不调用大模型：清理失效条目 → 挑出到期且没有活动心跳的会话 → 以会话目录拉起 `pi --session <id> --mode rpc`，发送 `{"type":"compact"}`。会话还有进程在跑时直接跳过，由活跃会话的进程内调度处理。`/auto-compact-cron status` 查看任务与会话列表，`/auto-compact-cron remove` 移除任务（不自动卸载）。
+扫描器（`auto-compact/scanner.ts`）纯规则判断，不调用大模型：清理失效条目 → 挑出到期且没有活动心跳的会话 → 以会话目录拉起 `pi --session <id> --mode rpc`，发送 `{"type":"compact"}`。心跳只用于判断归属：会话在线由 Pi 处理，关闭后由 cron 接手。扫描器先占用会话，再确认它仍离线且到期，等 RPC 退出后释放；如果离线压缩已接手，重开会提示稍后重试，避免继续使用压缩前读入的历史。`/auto-compact-cron status` 查看任务与会话列表，`/auto-compact-cron remove` 移除任务（不自动卸载）。
 
-已知限制：心跳由 taropi-core 写入，用 `--no-extensions` 打开的会话没有心跳，极端情况下可能与扫描器并发压缩同一个会话；`every` 离线触发按“当前时间 + 间隔”推进，不补错过的历史次数；扫描日志不轮转。
+升级后已打开的旧 Pi 窗口需要重开或 `/reload` 才会写入新位置的心跳。用 `--no-extensions` 打开的会话没有心跳，极端情况下可能与扫描器并发压缩同一个会话；`every` 离线触发按“当前时间 + 间隔”推进，不补错过的历史次数；扫描日志不轮转。
 
 ### 权限管控（可选）
 

@@ -72,6 +72,7 @@ describe("cron 任务安装", () => {
 
   it("生成的命令行包含运行时、扫描器、日志与标记", () => {
     const line = buildScannerCronLine({ node: "/usr/bin/node", scanner: "/a/scanner.ts", log: "/a/scanner.log" });
+    expect(line).toContain('PI_CODING_AGENT_DIR="');
     expect(line).toContain("/usr/bin/node");
     expect(line).toContain("/a/scanner.ts");
     expect(line).toContain("/a/scanner.log");

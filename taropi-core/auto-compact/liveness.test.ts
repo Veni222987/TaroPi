@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readActiveSessionIds, readLivenessRecords, SessionLiveness, type LivenessRecord } from "./liveness.ts";
+import { getLivenessDirectory, readActiveSessionIds, readLivenessRecords, SessionLiveness, type LivenessRecord } from "./liveness.ts";
 
 let directory: string;
 
@@ -15,35 +15,45 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-function flush(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 10));
-}
-
 describe("会话心跳", () => {
+  it("交互进程和无 XDG 环境的扫描器使用同一心跳目录", () => {
+    vi.stubEnv("PI_CODING_AGENT_DIR", directory);
+    vi.stubEnv("XDG_RUNTIME_DIR", "/run/user/1000");
+    try {
+      const interactive = getLivenessDirectory();
+      vi.stubEnv("XDG_RUNTIME_DIR", undefined);
+      expect(getLivenessDirectory()).toBe(interactive);
+      expect(interactive).toBe(join(directory, "taropi", "auto-compact", "liveness"));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("启动后写入心跳文件，停止后删除", async () => {
     const liveness = new SessionLiveness({ directory });
-    liveness.start("sess-1");
-    await flush();
+    await liveness.start("sess-1");
     const file = join(directory, "sess-1.json");
     const record = JSON.parse(await readFile(file, "utf8")) as LivenessRecord;
     expect(record.sessionId).toBe("sess-1");
     expect(record.pid).toBe(process.pid);
 
-    liveness.stop();
-    await flush();
+    await liveness.stop();
     await expect(readFile(file, "utf8")).rejects.toThrow();
   });
 
   it("心跳定时器刷新更新时间", async () => {
     const liveness = new SessionLiveness({ directory, heartbeatMs: 20 });
-    liveness.start("sess-2");
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    const first = JSON.parse(await readFile(join(directory, "sess-2.json"), "utf8")) as LivenessRecord;
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    const second = JSON.parse(await readFile(join(directory, "sess-2.json"), "utf8")) as LivenessRecord;
-    expect(second.updatedAt).toBeGreaterThan(first.updatedAt);
-    liveness.stop();
-    await flush();
+    await liveness.start("sess-2");
+    try {
+      const file = join(directory, "sess-2.json");
+      const first = JSON.parse(await readFile(file, "utf8")) as LivenessRecord;
+      await vi.waitFor(async () => {
+        const latest = JSON.parse(await readFile(file, "utf8")) as LivenessRecord;
+        expect(latest.updatedAt).toBeGreaterThan(first.updatedAt);
+      });
+    } finally {
+      await liveness.stop();
+    }
   });
 
   it("只读取存活进程且未过期的心跳", async () => {
@@ -71,10 +81,8 @@ describe("会话心跳", () => {
   it("目录不存在时返回空集合，非法会话 id 不写文件", async () => {
     expect([...await readActiveSessionIds({ directory: join(directory, "missing") })]).toEqual([]);
     const liveness = new SessionLiveness({ directory });
-    liveness.start("../evil");
-    await flush();
-    liveness.stop();
-    await flush();
+    await liveness.start("../evil");
+    await liveness.stop();
     expect(await readLivenessRecords(directory)).toEqual([]);
   });
 });

@@ -1,24 +1,34 @@
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { basename } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createHudClient } from "taropi-hud/api";
 import { compactUsingCuprum } from "./compactor.ts";
 import { OfflineCompactSync } from "./offline.ts";
+import { isOfflineCompacting } from "./ownership.ts";
 import { AutoCompactRuntime } from "./scheduler.ts";
 import { formatAutoCompactHud, formatOfflineStatus, readCompactionStats, type CompactionStats } from "./stats.ts";
-import { AUTO_COMPACT_ENTRY, formatRulesStatus, type AutoCompactRule } from "./types.ts";
+import { AUTO_COMPACT_ENTRY, formatRulesStatus, isOfflineCompactRunner, type AutoCompactRule } from "./types.ts";
 import { AutoCompactPanel } from "./ui.ts";
 
 // registerAutoCompact 注册 /auto-compact、会话级调度、离线压缩和铜牌模型压缩。
 export function registerAutoCompact(pi: ExtensionAPI): void {
-  let active: ExtensionContext | ExtensionCommandContext | undefined;
-  const sync = new OfflineCompactSync({ warn: (message) => active?.ui.notify(message, "warning") });
+  let active: ExtensionContext | undefined;
+  let openingBlocked = false;
+  let lifecycle = 0;
+  const sync = new OfflineCompactSync({
+    warn: (message) => {
+      if (active) active.ui.notify(message, "warning");
+      else console.warn(`[auto-compact] ${message}`);
+    },
+  });
   const runtime = new AutoCompactRuntime(
     (rules) => {
       pi.appendEntry(AUTO_COMPACT_ENTRY, { rules });
     },
     {
       onRulesSaved: (rules, ctx) => void sync.save(rules, ctx),
-      onActivity: (ctx) => void sync.recordActivity(ctx),
-      onCompacted: (ctx) => void sync.recordCompacted(ctx),
+      onActivity: (ctx, settledAt) => sync.recordActivity(ctx, settledAt),
+      onCompacted: (ctx) => sync.recordCompacted(ctx),
+      onIdleConsumed: (ctx) => void sync.recordBusy(ctx),
     },
   );
   let compactionStats: CompactionStats = { count: 0 };
@@ -39,6 +49,7 @@ export function registerAutoCompact(pi: ExtensionAPI): void {
   pi.registerCommand("auto-compact", {
     description: "配置当前会话的自动压缩策略（every / idle / cron）",
     handler: async (args, ctx) => {
+      if (openingBlocked) return;
       runtime.ensureRestored(ctx);
       const command = args.trim();
       if (command === "clear") {
@@ -93,35 +104,65 @@ export function registerAutoCompact(pi: ExtensionAPI): void {
     },
   });
 
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", async (_event, ctx) => {
+    if (isOfflineCompactRunner(ctx.mode)) return;
+    const current = ++lifecycle;
     active = ctx;
-    runtime.restore(ctx);
+    openingBlocked = true;
+    const resume = runtime.restore(ctx, true);
     rememberCompactions(ctx);
-    void sync.start(runtime.snapshot(), ctx);
     hud.render();
+    const restored = await sync.start(runtime.snapshot(), ctx);
+    if (current !== lifecycle) return;
+    if (!restored) {
+      // Pi 在 session_start 之前已读入历史，不能拿这份旧快照接着写。
+      ctx.ui.notify("此会话正在离线压缩，请在压缩结束后重新打开。", "warning");
+      ctx.shutdown();
+      return;
+    }
+    openingBlocked = false;
+    resume(restored);
   });
-  pi.on("session_shutdown", () => {
+  pi.on("session_before_switch", async (event, ctx) => {
+    const id = event.targetSessionFile && /_([\da-f-]{36})\.jsonl$/i.exec(basename(event.targetSessionFile))?.[1];
+    if (!id || !await isOfflineCompacting(id)) return;
+    ctx.ui.notify("目标会话正在离线压缩，请在压缩结束后重试。", "warning");
+    return { cancel: true };
+  });
+  pi.on("session_shutdown", async (event) => {
+    lifecycle += 1;
+    active = undefined;
     runtime.stop();
-    void sync.stop();
+    await sync.stop(event.reason === "reload");
   });
-  pi.on("input", (_event, ctx) => runtime.onActivity(ctx));
-  pi.on("agent_start", (_event, ctx) => runtime.onBusy(ctx));
+  pi.on("input", () => openingBlocked ? { action: "handled" } : undefined);
+  pi.on("agent_start", (_event, ctx) => {
+    if (openingBlocked || isOfflineCompactRunner(ctx.mode)) return;
+    runtime.onBusy(ctx);
+    return sync.recordBusy(ctx);
+  });
   pi.on("agent_settled", (_event, ctx) => {
-    runtime.onSettled(ctx);
-    void sync.recordActivity(ctx);
+    if (!openingBlocked && !isOfflineCompactRunner(ctx.mode)) return runtime.onSettled(ctx);
   });
   pi.on("ui_prompt_start", () => runtime.onPrompt(true));
   pi.on("ui_prompt_end", (_event, ctx) => runtime.onPrompt(false, ctx));
-  pi.on("session_before_compact", (event, ctx) => compactUsingCuprum(event, ctx));
+  pi.on("session_before_compact", async (event, ctx) => {
+    if (openingBlocked) return { cancel: true };
+    return compactUsingCuprum(event, ctx);
+  });
   pi.on("session_compact", (_event, ctx) => {
-    runtime.onCompactFinished(ctx);
-    runtime.onCompacted(ctx);
+    // 离线 RPC 只负责压缩，下一次到期时间由扫描器统一推进。
+    if (openingBlocked || isOfflineCompactRunner(ctx.mode)) return;
+    const saved = runtime.onCompacted(ctx);
     rememberCompactions(ctx);
     hud.render();
+    return saved;
   });
   pi.on("session_tree", (_event, ctx) => {
     rememberCompactions(ctx);
     hud.render();
   });
-  pi.on("session_compact_failed", (_event, ctx) => runtime.onCompactFinished(ctx));
+  pi.on("session_compact_failed", (event, ctx) => {
+    if (!isOfflineCompactRunner(ctx.mode)) runtime.onCompactFailed(ctx, event.errorMessage);
+  });
 }

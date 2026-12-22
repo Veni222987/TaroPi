@@ -1,8 +1,9 @@
 // 全模式会话心跳：让离线扫描器判断某个会话当前是否有进程在跑。
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { getAgentConfigDirectory, getRegistryDirectory } from "./registry.ts";
 
 export const LIVENESS_VERSION = 1;
 
@@ -26,12 +27,9 @@ export interface LivenessOptions {
   isProcessAlive?: (pid: number) => boolean;
 }
 
-// getLivenessDirectory 返回心跳文件目录，优先 XDG_RUNTIME_DIR，否则退到临时目录。
+// getLivenessDirectory 与注册表使用同一配置根目录，不依赖 cron 可能缺失的 XDG_RUNTIME_DIR。
 export function getLivenessDirectory(): string {
-  const runtimeDirectory = process.env.XDG_RUNTIME_DIR?.trim();
-  if (runtimeDirectory) return join(runtimeDirectory, "taropi-liveness");
-  const userId = typeof process.getuid === "function" ? String(process.getuid()) : "user";
-  return join(tmpdir(), `taropi-liveness-${userId}`);
+  return join(getRegistryDirectory(), "liveness");
 }
 
 // isProcessAlive 判断 pid 对应的进程是否仍然存在，权限错误视为存活。
@@ -49,7 +47,6 @@ export class SessionLiveness {
   private readonly directory: string;
   private readonly heartbeatMs: number;
   private readonly now: () => number;
-  private readonly isAlive: (pid: number) => boolean;
   private current: LivenessRecord | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private writeQueue: Promise<void> = Promise.resolve();
@@ -58,13 +55,12 @@ export class SessionLiveness {
     this.directory = options.directory ?? getLivenessDirectory();
     this.heartbeatMs = options.heartbeatMs ?? DEFAULT_LIVENESS_HEARTBEAT_MS;
     this.now = options.now ?? Date.now;
-    this.isAlive = options.isProcessAlive ?? isProcessAlive;
   }
 
   // start 开始为指定会话写心跳，重复调用会切换目标会话。
-  start(sessionId: string): void {
-    this.stop();
-    if (!SESSION_ID_PATTERN.test(sessionId)) return;
+  start(sessionId: string): Promise<void> {
+    void this.stop();
+    if (!SESSION_ID_PATTERN.test(sessionId)) return this.writeQueue;
     this.current = { version: LIVENESS_VERSION, sessionId, pid: process.pid, updatedAt: this.now() };
     this.queueWrite();
     this.timer = setInterval(() => {
@@ -73,33 +69,33 @@ export class SessionLiveness {
       this.queueWrite();
     }, this.heartbeatMs);
     this.timer.unref?.();
+    return this.writeQueue;
   }
 
-  // stop 停止心跳并删除本进程写的心跳文件。
-  stop(): void {
+  // stop 停止心跳并按需清理本进程的文件；重载期间可以保留最后一次心跳。
+  stop(keepHeartbeat = false): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
     const record = this.current;
     this.current = undefined;
-    if (!record) return;
-    this.writeQueue = this.writeQueue
-      .catch(() => undefined)
-      .then(() => unlink(this.getFilePath(record.sessionId)).catch(() => undefined));
+    if (!record || keepHeartbeat) return this.writeQueue;
+    this.writeQueue = this.writeQueue.then(async () => {
+      const file = this.getFilePath(record.sessionId);
+      if ((await readLivenessFile(file))?.pid === process.pid) await unlink(file).catch(() => undefined);
+    });
+    return this.writeQueue;
   }
 
   private queueWrite(): void {
     const record = this.current;
     if (!record) return;
-    this.writeQueue = this.writeQueue
-      .catch(() => undefined)
-      .then(async () => {
-        const file = this.getFilePath(record.sessionId);
-        await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-        const temporary = `${file}.${randomUUID()}.tmp`;
-        await writeFile(temporary, JSON.stringify(record), { encoding: "utf8", mode: 0o600 });
-        await rename(temporary, file);
-        if (!this.current) await unlink(file).catch(() => undefined);
-      });
+    this.writeQueue = this.writeQueue.then(async () => {
+      const file = this.getFilePath(record.sessionId);
+      await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+      const temporary = `${file}.${randomUUID()}.tmp`;
+      await writeFile(temporary, JSON.stringify(record), { encoding: "utf8", mode: 0o600 });
+      await rename(temporary, file);
+    }).catch(() => undefined);
   }
 
   private getFilePath(sessionId: string): string {
@@ -130,12 +126,26 @@ export async function readActiveSessionIds(options: LivenessOptions & { staleMs?
   const staleMs = options.staleMs ?? DEFAULT_LIVENESS_STALE_MS;
   const isAlive = options.isProcessAlive ?? isProcessAlive;
   const active = new Set<string>();
-  for (const record of await readLivenessRecords(options.directory)) {
+  const directories = options.directory ? [options.directory] : [getLivenessDirectory(), ...legacyLivenessDirectories()];
+  const records = (await Promise.all(directories.map(readLivenessRecords))).flat();
+  for (const record of records) {
     if (now - record.updatedAt > staleMs) continue;
     if (!isAlive(record.pid)) continue;
     active.add(record.sessionId);
   }
   return active;
+}
+
+function legacyLivenessDirectories(): string[] {
+  // 兼容已打开的旧默认实例；自定义配置根不与其他实例共享心跳。
+  if (getAgentConfigDirectory() !== join(homedir(), ".pi", "agent")) return [];
+  const uid = process.getuid?.();
+  const runtime = process.env.XDG_RUNTIME_DIR?.trim();
+  return [...new Set([
+    join(tmpdir(), `taropi-liveness-${uid ?? "user"}`),
+    ...(uid === undefined ? [] : [join("/run/user", String(uid), "taropi-liveness")]),
+    ...(runtime ? [join(runtime, "taropi-liveness")] : []),
+  ])];
 }
 
 async function readLivenessFile(file: string): Promise<LivenessRecord | undefined> {
