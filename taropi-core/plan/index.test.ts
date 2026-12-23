@@ -104,7 +104,7 @@ describe("Plan 注册与三态流转", () => {
 		const tool = api.registerTool.mock.calls[0]?.[0];
 		expect(tool).toMatchObject({ name: "plan", exposure: "model-only", executionMode: "sequential" });
 		expect(tool.parameters.properties.action.enum).toEqual(["status", "submit", "complete", "exit"]);
-		expect(api.on.mock.calls.map(([name]) => name)).toEqual(["tool_call", "input", "agent_settled", "session_compact_failed", "session_start", "session_shutdown"]);
+		expect(api.on.mock.calls.map(([name]) => name)).toEqual(["session_shutdown", "tool_call", "input", "agent_settled", "session_compact_failed", "session_start", "session_shutdown"]);
 		expect(api.appendEntry).not.toHaveBeenCalled(); expect(api.setActiveTools).not.toHaveBeenCalled();
 	});
 	it("缺任务保持 idle，未知 Skill 告警并保留原参数为普通任务", async () => {

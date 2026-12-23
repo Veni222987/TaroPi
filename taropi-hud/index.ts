@@ -56,6 +56,7 @@ let cumCacheReadTokens = 0;
 let cumCacheWriteTokens = 0;
 const contextEstimateCache: ContextEstimateCache = {};
 let latestCtx: ExtensionContext | undefined;
+let activeSession: symbol | undefined;
 let hudRenderSuspended = false;
 let pendingHudResume: ReturnType<typeof setTimeout> | undefined;
 let pendingPresenceResync: ReturnType<typeof setTimeout> | undefined;
@@ -259,13 +260,12 @@ async function getGit(directory: string): Promise<GitStatus | null> {
   }
 }
 
-async function buildHud(ctx: ExtensionContext): Promise<string[]> {
+function buildHud(ctx: ExtensionContext, git: GitStatus | null): string[] {
   const lines: string[] = [DIVIDER];
   const parts: string[] = [];
   const home = homedir();
 
   if (cwd) parts.push(`${c(I_PATH, ORANGE)} ${c(shortenDisplayPath(cwd, home, 30), ORANGE)}`);
-  const git = await getGit(cwd);
   if (git) {
     let gitText = `${c(I_BRANCH, CYAN)} ${c(`${git.branch}${git.isDirty ? "*" : ""}`, CYAN)}`;
     const details: string[] = [];
@@ -329,14 +329,19 @@ function formatAgentStatusLine(status: "idle" | "working", directories: readonly
 
 function clearHud(ctx?: ExtensionContext): void {
   const target = ctx ?? latestCtx;
-  if (target) target.ui.setWidget("taropi-hud", undefined, { placement: "belowEditor" });
+  try {
+    if (target?.mode === "tui") target.ui.setWidget("taropi-hud", undefined, { placement: "belowEditor" });
+  } catch {
+    // UI 已不可用时，不能阻断后续生命周期清理。
+  }
 }
 
 // resolvePresenceStatus 计算当前会话状态；ctx 不可用或已过期时返回 undefined。
 function resolvePresenceStatus(ctx?: ExtensionContext): AgentSessionStatus | undefined {
   const target = ctx ?? latestCtx;
-  if (!target || target.mode !== "tui") return undefined;
+  if (!activeSession || !target) return undefined;
   try {
+    if (target.mode !== "tui") return undefined;
     return waitingForUser || (!agentRunActive && target.isIdle()) ? "idle" : "working";
   } catch {
     return undefined;
@@ -357,8 +362,11 @@ function clearPresenceResync(): void {
 // 压缩事件先于 Pi 清除压缩标记，需要短暂重查直到状态真正变为 idle。
 function schedulePresenceResync(ctx: ExtensionContext): void {
   clearPresenceResync();
+  const session = activeSession;
+  if (!session) return;
   let attempts = 0;
   const tick = (): void => {
+    if (session !== activeSession) return;
     pendingPresenceResync = undefined;
     attempts += 1;
     const status = syncPresence(ctx);
@@ -378,8 +386,10 @@ function suspendHudRendering(ctx?: ExtensionContext): void {
 }
 
 function scheduleHudResume(): void {
-  if (!hudRenderSuspended || pendingHudResume) return;
+  const session = activeSession;
+  if (!session || !hudRenderSuspended || pendingHudResume) return;
   pendingHudResume = setTimeout(() => {
+    if (session !== activeSession) return;
     pendingHudResume = undefined;
     hudRenderSuspended = false;
     void refreshHud();
@@ -388,24 +398,36 @@ function scheduleHudResume(): void {
 }
 
 async function refreshHud(ctx?: ExtensionContext): Promise<void> {
-  if (hudRenderSuspended) return;
+  const session = activeSession;
   const target = ctx ?? latestCtx;
-  if (!target || target.mode !== "tui") return;
+  if (!session || !target || hudRenderSuspended) return;
   try {
-    const lines = await buildHud(target);
-    if (!hudRenderSuspended) target.ui.setWidget("taropi-hud", lines, { placement: "belowEditor" });
+    if (target.mode !== "tui") return;
+    const git = await getGit(cwd);
+    if (session !== activeSession || hudRenderSuspended) return;
+    const lines = buildHud(target, git);
+    target.ui.setWidget("taropi-hud", lines, { placement: "belowEditor" });
   } catch {
-    // HUD 基础信息采集失败时保留上一次终端内容。
+    // HUD 基础信息或 UI 暂不可用时保留上一次终端内容。
   }
 }
 
-async function refreshPanels(request: HudRefreshRequest, ctx?: ExtensionContext): Promise<string[]> {
+async function refreshPanels(request: HudRefreshRequest, ctx?: ExtensionContext): Promise<string[] | undefined> {
+  const session = activeSession;
   const target = ctx ?? latestCtx;
   const registered = panels.get(request.key);
-  if (!target) return registered.map((panel) => panel.provider.key);
+  if (!session || !target) return registered.map((panel) => panel.provider.key);
   const results = await panels.refresh(request.key, target, request.reason);
+  if (session !== activeSession) return undefined;
   await refreshHud(target);
+  if (session !== activeSession) return undefined;
   return results.flatMap((result, index) => result.status === "rejected" ? [registered[index]?.provider.key ?? "unknown"] : []);
+}
+
+function stopPresence(store?: AgentSessionPresenceStore): void {
+  void store?.stop().catch(() => {
+    // 单次写盘失败不阻断终止，残留记录会按心跳过期清理。
+  });
 }
 
 function updateUsageTotals(message: unknown): void {
@@ -432,24 +454,28 @@ export function registerHud(pi: ExtensionAPI): void {
   const hostFlags = globalThis as typeof globalThis & Record<symbol, boolean | undefined>;
   if (hostFlags[HUD_HOST_SLOT]) return;
   hostFlags[HUD_HOST_SLOT] = true;
+  let closed = false;
 
   pi.events.on(HUD_EVENTS.register, (value: unknown) => {
+    if (closed) return;
     const registration = value as { version?: unknown; provider?: unknown } | undefined;
     const provider = registration?.provider as Partial<HudPanelProvider> | undefined;
     if (registration?.version !== HUD_PROTOCOL_VERSION || !provider || typeof provider.key !== "string") return;
     if (typeof provider.refresh !== "function" || typeof provider.render !== "function") return;
     if (provider.timeoutMs !== undefined && (!Number.isFinite(provider.timeoutMs) || provider.timeoutMs <= 0)) return;
     panels.register(provider as HudPanelProvider);
-    void refreshPanels({ key: provider.key, reason: "initial" });
+    return refreshPanels({ key: provider.key, reason: "initial" });
   });
   pi.events.on(HUD_EVENTS.unregister, (value: unknown) => {
+    if (closed) return;
     const request = value as { key?: unknown; provider?: unknown } | undefined;
     if (typeof request?.key !== "string" || !request.provider) return;
     panels.unregister(request.key, request.provider as HudPanelProvider);
-    void refreshHud();
+    return refreshHud();
   });
-  pi.events.on(HUD_EVENTS.render, () => void refreshHud());
-  pi.events.on(HUD_EVENTS.refresh, (value: unknown) => {
+  pi.events.on(HUD_EVENTS.render, () => closed ? undefined : refreshHud());
+  pi.events.on(HUD_EVENTS.refresh, async (value: unknown) => {
+    if (closed) return;
     const request = value as Partial<HudRefreshRequest> | undefined;
     if (!request || (request.key !== undefined && typeof request.key !== "string")) return;
     const normalized: HudRefreshRequest = {
@@ -457,21 +483,25 @@ export function registerHud(pi: ExtensionAPI): void {
       reason: request.reason === "initial" || request.reason === "command" ? request.reason : "external",
       requestId: request.requestId,
     };
-    void refreshPanels(normalized).then((failedKeys) => {
-      if (normalized.requestId) pi.events.emit(HUD_EVENTS.refreshResult, { requestId: normalized.requestId, failedKeys });
-    });
+    const failedKeys = await refreshPanels(normalized);
+    if (!closed && failedKeys && normalized.requestId) {
+      pi.events.emit(HUD_EVENTS.refreshResult, { requestId: normalized.requestId, failedKeys });
+    }
   });
 
   pi.registerCommand("hud-fresh", {
     description: "并发刷新全部 HUD 子版块并统一显示结果",
     handler: async (_args, ctx) => {
+      if (closed) return;
       const failedKeys = await refreshPanels({ reason: "command" }, ctx);
+      if (closed || !failedKeys) return;
       if (failedKeys.length > 0) ctx.ui.notify(`HUD 刷新完成，失败: ${failedKeys.join(", ")}`, "warning");
       else ctx.ui.notify("HUD 已刷新", "info");
     },
   });
 
   pi.events.on(ASK_USER_BLOCKED_EVENT, (value: unknown) => {
+    if (closed || !activeSession) return;
     const event = value as AskUserBlockedEvent | undefined;
     if (event?.active === true) {
       waitingForUser = true;
@@ -486,21 +516,25 @@ export function registerHud(pi: ExtensionAPI): void {
   pi.events.emit(HUD_EVENTS.hostReady, { version: HUD_PROTOCOL_VERSION });
 
   pi.on("session_shutdown", (_event, ctx) => {
+    if (closed) return;
+    closed = true;
+    activeSession = undefined;
+    latestCtx = undefined;
     resetContextEstimateCache(contextEstimateCache);
     panels.invalidate();
-    latestCtx = undefined;
-    const activePresence = presence;
+    stopPresence(presence);
     presence = undefined;
-    void activePresence?.stop();
     clearPresenceResync();
     if (pendingHudResume) clearTimeout(pendingHudResume);
     pendingHudResume = undefined;
     hudRenderSuspended = false;
-    if (ctx.mode === "tui") clearHud(ctx);
     hostFlags[HUD_HOST_SLOT] = false;
+    clearHud(ctx);
   });
 
   pi.on("session_start", (_event, ctx) => {
+    if (closed) return;
+    const session = activeSession = Symbol();
     latestCtx = ctx;
     hudRenderSuspended = false;
     if (pendingHudResume) clearTimeout(pendingHudResume);
@@ -515,53 +549,61 @@ export function registerHud(pi: ExtensionAPI): void {
     modelProvider = ctx.model?.provider ?? "";
     modelId = ctx.model?.id ?? "";
     if (ctx.mode === "tui") {
-      const previousPresence = presence;
+      stopPresence(presence);
       presence = new AgentSessionPresenceStore({
-        onChange: () => void refreshHud(),
-        resolveStatus: () => resolvePresenceStatus(),
+        onChange: () => { if (session === activeSession) void refreshHud(); },
+        resolveStatus: () => session === activeSession ? resolvePresenceStatus() : undefined,
       });
-      void previousPresence?.stop();
       presence.start(ctx.sessionManager.getSessionId(), ctx.cwd, "idle");
       ctx.ui.setFooter(() => ({ invalidate() {}, render: () => [] }));
     }
-    void refreshPanels({ reason: "initial" }, ctx);
+    void refreshPanels({ reason: "initial" }, ctx).catch((error: unknown) => {
+      console.warn("[taropi-hud] 初始化刷新失败：", error);
+    });
   });
 
   pi.on("model_select", (event, ctx) => {
+    if (closed || !activeSession) return;
     latestCtx = ctx;
     modelProvider = event.model?.provider ?? "";
     modelId = event.model?.id ?? "";
     void refreshHud(ctx);
   });
   pi.on("turn_end", (event, ctx) => {
+    if (closed || !activeSession) return;
     latestCtx = ctx;
     updateUsageTotals(event.message);
     void refreshHud(ctx);
   });
   pi.on("session_tree", (_event, ctx) => {
+    if (closed || !activeSession) return;
     latestCtx = ctx;
     resetContextEstimateCache(contextEstimateCache);
     loadUsageTotals(ctx);
     void refreshHud(ctx);
   });
   pi.on("agent_start", (_event, ctx) => {
+    if (closed || !activeSession) return;
     latestCtx = ctx;
     agentRunActive = true;
     syncPresence(ctx);
     void refreshHud(ctx);
   });
   pi.on("agent_settled", (_event, ctx) => {
+    if (closed || !activeSession) return;
     latestCtx = ctx;
     agentRunActive = false;
     syncPresence(ctx);
     void refreshHud(ctx);
   });
   pi.on("session_before_compact", (_event, ctx) => {
+    if (closed || !activeSession) return;
     latestCtx = ctx;
     agentRunActive = true;
     syncPresence(ctx);
   });
   pi.on("session_compact", (_event, ctx) => {
+    if (closed || !activeSession) return;
     latestCtx = ctx;
     agentRunActive = false;
     syncPresence(ctx);
@@ -570,6 +612,7 @@ export function registerHud(pi: ExtensionAPI): void {
     void refreshHud(ctx);
   });
   pi.on("session_compact_failed", (_event, ctx) => {
+    if (closed || !activeSession) return;
     latestCtx = ctx;
     agentRunActive = false;
     syncPresence(ctx);
@@ -577,11 +620,13 @@ export function registerHud(pi: ExtensionAPI): void {
     void refreshHud(ctx);
   });
   pi.on("ui_prompt_start", (_event, ctx) => {
+    if (closed || !activeSession) return;
     latestCtx = ctx;
     waitingForUser = true;
     syncPresence(ctx);
   });
   pi.on("ui_prompt_end", (_event, ctx) => {
+    if (closed || !activeSession) return;
     latestCtx = ctx;
     waitingForUser = false;
     syncPresence(ctx);

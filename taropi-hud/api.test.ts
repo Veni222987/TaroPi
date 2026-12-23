@@ -6,9 +6,12 @@ import { HUD_EVENTS } from "./protocol.ts";
 function createPi() {
   const listeners = new Map<string, Array<(value: unknown) => void>>();
   const emitted: Array<{ channel: string; value: unknown }> = [];
+  const hooks = new Map<string, () => void>();
   return {
     emitted,
+    hooks,
     pi: {
+      on: (event: string, handler: () => void) => hooks.set(event, handler),
       events: {
         emit(channel: string, value: unknown) {
           emitted.push({ channel, value });
@@ -49,6 +52,23 @@ describe("HUD 客户端", () => {
     await hud.refreshAll();
 
     expect(emitted.filter((item) => item.channel === HUD_EVENTS.refresh)).toHaveLength(2);
+  });
+
+  it("关闭会话时结束待回执刷新，旧客户端和句柄不再发事件", async () => {
+    const { pi, emitted, hooks } = createPi();
+    const hud = createHudClient(pi);
+    const panel = hud.register({ key: "balance", refresh: () => "100", render: () => [] });
+    const pending = panel.refresh();
+    hooks.get("session_shutdown")!();
+    await pending;
+
+    const before = emitted.length;
+    hud.render();
+    panel.render();
+    panel.unregister();
+    await panel.refresh();
+    await hud.refreshAll();
+    expect(emitted).toHaveLength(before);
   });
 
   it("拒绝缺少刷新或渲染能力的版块", () => {

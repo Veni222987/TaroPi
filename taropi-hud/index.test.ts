@@ -6,11 +6,10 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { formatUsageSummary, registerHud } from "./index.ts";
 
-vi.mock("node:child_process", () => ({
-  execFile: (_file: unknown, _args: unknown, _options: unknown, callback: (error: Error) => void) => {
-    callback(new Error("git disabled"));
-  },
-}));
+import { HUD_EVENTS } from "./protocol.ts";
+
+const execGit = vi.hoisted(() => vi.fn());
+vi.mock("node:child_process", () => ({ execFile: execGit }));
 
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 
@@ -45,6 +44,7 @@ describe("HUD 基础行", () => {
   let widgets: string[][] = [];
   let hooks = new Map<string, Handler>();
   let ctx: ExtensionContext;
+  const events = new Map<string, (value: unknown) => unknown>();
 
   afterEach(async () => {
     await hooks.get("session_shutdown")?.({}, ctx);
@@ -74,6 +74,8 @@ describe("HUD 基础行", () => {
     process.env.XDG_RUNTIME_DIR = runtimeDir;
     widgets = [];
     hooks = new Map();
+    events.clear();
+    execGit.mockReset().mockImplementation((_command, _args, _options, callback) => callback(new Error("git disabled")));
     ctx = {
       mode: "tui",
       cwd: "/tmp/demo",
@@ -91,13 +93,49 @@ describe("HUD 基础行", () => {
       },
     } as unknown as ExtensionContext;
     registerHud({
-      events: { on: vi.fn(), emit: vi.fn() },
+      events: { on: (name: string, handler: (value: unknown) => unknown) => events.set(name, handler), emit: vi.fn() },
       registerCommand: vi.fn(),
       on: (event: string, handler: Handler) => {
         hooks.set(event, handler);
       },
     } as unknown as ExtensionAPI);
   }
+
+  it("事件总线重绘遇到已失效的 mode getter 不会泄漏拒绝", async () => {
+    startHud(() => undefined);
+    await hooks.get("session_start")?.({}, ctx);
+    const before = widgets.length;
+    Object.defineProperty(ctx, "mode", { configurable: true, get() {
+      throw new Error("This extension ctx is stale after session replacement or reload.");
+    } });
+    try {
+      await events.get(HUD_EVENTS.render)!(undefined);
+      expect(widgets).toHaveLength(before);
+    } finally {
+      Object.defineProperty(ctx, "mode", { value: "tui" });
+    }
+  });
+
+  it("关闭后即使 Git 结果迟到，也不会再读旧 ctx 或写 widget", async () => {
+    const usage = vi.fn(() => undefined);
+    startHud(usage);
+    await hooks.get("session_start")?.({}, ctx);
+    await vi.waitFor(() => expect(widgets.length).toBeGreaterThan(0));
+    const before = widgets.length;
+    usage.mockClear();
+    let finishGit!: () => void;
+    execGit.mockImplementationOnce((_command, _args, _options, callback) => {
+      finishGit = () => callback(new Error("git disabled"));
+    });
+    const rendering = events.get(HUD_EVENTS.render)!(undefined);
+    expect(finishGit).toBeTypeOf("function");
+    await hooks.get("session_shutdown")?.({}, ctx);
+    finishGit();
+    await rendering;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(usage).not.toHaveBeenCalled();
+    expect(widgets).toHaveLength(before);
+  });
 
   it("会话开始后不显示 loop，时长紧跟命中率", async () => {
     startHud(() => ({ tokens: 122_400, percent: 12.2, contextWindow: 1_000_000 }));

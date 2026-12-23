@@ -43,16 +43,34 @@ function requestId(): string {
 export function createHudClient(pi: ExtensionAPI): HudClient {
   const providers = new Map<string, HudPanelProvider>();
   const pending = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
+  let closed = false;
+
+  pi.on("session_shutdown", () => {
+    closed = true;
+    providers.clear();
+    for (const completion of pending.values()) completion.resolve();
+    pending.clear();
+  });
+
+  function render(): void {
+    if (!closed) pi.events.emit(HUD_EVENTS.render, undefined);
+  }
 
   function announce(provider: HudPanelProvider): void {
     pi.events.emit(HUD_EVENTS.register, { version: HUD_PROTOCOL_VERSION, provider });
   }
 
   function requestRefresh(key: string | undefined, reason: HudRefreshReason): Promise<void> {
+    if (closed) return Promise.resolve();
     const id = requestId();
     return new Promise<void>((resolve, reject) => {
       pending.set(id, { resolve, reject });
-      pi.events.emit(HUD_EVENTS.refresh, { key, reason, requestId: id } satisfies HudRefreshRequest);
+      try {
+        pi.events.emit(HUD_EVENTS.refresh, { key, reason, requestId: id } satisfies HudRefreshRequest);
+      } catch (error) {
+        pending.delete(id);
+        reject(error);
+      }
     });
   }
 
@@ -75,8 +93,10 @@ export function createHudClient(pi: ExtensionAPI): HudClient {
   return {
     register<T>(provider: HudPanelProvider<T>): HudPanelHandle {
       validateProvider(provider);
-      providers.set(provider.key, provider);
-      announce(provider);
+      if (!closed) {
+        providers.set(provider.key, provider);
+        announce(provider);
+      }
       let active = true;
       return {
         key: provider.key,
@@ -85,10 +105,10 @@ export function createHudClient(pi: ExtensionAPI): HudClient {
           await requestRefresh(provider.key, reason);
         },
         render: () => {
-          if (active) pi.events.emit(HUD_EVENTS.render, undefined);
+          if (active) render();
         },
         unregister: () => {
-          if (!active) return;
+          if (closed || !active) return;
           active = false;
           if (providers.get(provider.key) !== provider) return;
           providers.delete(provider.key);
@@ -97,6 +117,6 @@ export function createHudClient(pi: ExtensionAPI): HudClient {
       };
     },
     refreshAll: async (reason = "external") => requestRefresh(undefined, reason),
-    render: () => pi.events.emit(HUD_EVENTS.render, undefined),
+    render,
   };
 }

@@ -50,4 +50,4 @@ export default function registerBalanceHud(pi: ExtensionAPI): void {
 - `timeoutMs` 默认为 10 秒。失败时 HUD 保留上一次成功数据；首次失败显示错误状态。
 - `handle.refresh()` 只刷新该版块；`hud.refreshAll()` 刷新所有版块；`handle.render()` 和 `hud.render()` 只重绘，不拉取数据。
 - `/hud-fresh` 总是并发刷新当前全部版块，等待完成或超时后统一重绘并汇总失败项目。
-- 调用 `handle.unregister()` 可移除版块。会话切换和 `/reload` 后不应继续持有旧会话上下文。
+- 调用 `handle.unregister()` 可移除版块。会话切换和 `/reload` 时，旧客户端的待回执刷新会结束而不报错，旧句柄不再发事件；新扩展实例应重新注册版块。

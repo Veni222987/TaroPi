@@ -37,6 +37,7 @@ export class HudPanelRegistry {
 
   invalidate(): void {
     this.generation++;
+    this.panels.clear();
   }
 
   refresh(key: string | undefined, ctx: ExtensionContext, reason: HudRefreshReason): Promise<PromiseSettledResult<void>[]> {
