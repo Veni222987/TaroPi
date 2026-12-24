@@ -3,13 +3,13 @@ import { createHudClient } from "taropi-hud/api";
 import { registerCommandPromptRenderer } from "../command-prompt/index.ts";
 import { completePlanSkillArguments } from "./skill.ts";
 import { registerPlanTool } from "./tool.ts";
-import { PLAN_PHASE_MESSAGE, PlanWorkflow } from "./workflow.ts";
+import { PLAN_PHASE_MESSAGE, PlanWorkflow, type PlanSubAgentCoordinator } from "./workflow.ts";
 
 // registerPlan 注册唯一入口 /plan、固定流转工具及会话恢复，不改写历史或工具声明。
-export default function registerPlan(pi: ExtensionAPI): void {
+export default function registerPlan(pi: ExtensionAPI, subAgents?: PlanSubAgentCoordinator): void {
 	registerCommandPromptRenderer(pi, PLAN_PHASE_MESSAGE);
 	const hud = createHudClient(pi);
-	const workflow = new PlanWorkflow(pi, () => hud.render());
+	const workflow = new PlanWorkflow(pi, () => hud.render(), subAgents);
 	hud.register({
 		key: "plan-workflow",
 		refresh: () => undefined,

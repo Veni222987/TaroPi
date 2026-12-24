@@ -2,6 +2,13 @@ export type Phase = "idle" | "planning" | "implementing";
 export type PlanStatus = "planning" | "implementing" | "completed" | "exited";
 export type PlanAction = "status" | "submit" | "complete" | "exit";
 
+export interface AgentAssignment {
+	name: string;
+	cwd: string;
+	task: string;
+	branch?: string;
+}
+
 export interface PhaseConfig {
 	model?: string;
 	blockedTools: string[];
@@ -18,6 +25,8 @@ export interface PlanMetadata {
 	skill?: string;
 	adjustmentRounds: number;
 	pendingLaunch: boolean;
+	agents?: AgentAssignment[];
+	agentsDispatched?: boolean;
 	createdAt: string;
 	updatedAt: string;
 }
@@ -40,11 +49,14 @@ export interface WorkflowState {
 	planFile?: PlanFile;
 	adjustmentRounds: number;
 	pendingLaunch: boolean;
+	agents?: AgentAssignment[];
+	agentsDispatched?: boolean;
 }
 
 export interface PlanRequest {
 	action: PlanAction;
 	text?: string;
+	agents?: AgentAssignment[];
 }
 
 export interface PlanResult {

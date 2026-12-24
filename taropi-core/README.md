@@ -8,8 +8,7 @@ TaroPi 整合包，一个入口加载所有核心能力。
 |------|------|
 | 🧩 全局角色文本 | 读取 `~/.pi/agent/PREAMBLE.md`：只替换 Pi 的前导角色文本，工具摘要、规则、skills 与项目上下文继续由 Pi 动态生成 |
 | 📝 追加系统提示词 | Pi 原生 `APPEND_SYSTEM.md` 追加到默认提示词末尾，用于补充中文表达和工作方式规则 |
-| 🔧 Debugger sub-agent | `/debugger` / `#debugger` — 专门定位和修复 bug |
-| 🏗️ Developer sub-agent | `/developer` / `#developer` — 功能开发和代码重构 |
+| 🤖 子会话分工 | 仅 plan 结束确认后、实施规则下发前按计划中的 `agents` 派发：用原生 fork 创建带名称的子会话并继承压缩后上下文，后台 RPC 进程运行；主会话同时做自己的任务，可以 `Ctrl+R` 切入实时视图；有活跃子会话时 HUD 显示，完成自动结束进程并回收 |
 | 💬 主动提问 | 内置中文 `ask_user_question`：两层嵌套 Schema 兼容 Gemini，支持单选/多选、自动“输入内容”行、`previews` 分栏 Markdown 预览、备注、折叠与 RPC 降级 |
 | 🔎 一次性查证回答 | `/ask 问题` 只影响这一轮：界面只显示原始输入 `/ask 问题`，注入的查证规则进入模型上下文但不外显。要求先查证、直给结论，再按需拆解；每个例子都用 ASCII 字符图或具体数据示意说明关键变化，不用文字复述，并附可核对证据。它不是 `ask_user_question`，不改系统提示，也不进入或退出 plan |
 | 📋 Plan Workflow | `/plan 任务描述` — 首参数可通过 `/dev` 等名称前缀补全 `/skill:名称`，规划和实施使用同一个 Skill； 会话级三态（idle / planning / implementing）：只读调研 → 工具内真实用户确认 → 实施；状态与正文保存在同一个 Markdown frontmatter，支持中断、恢复、自然语言退出与手动切模型 |
@@ -220,28 +219,34 @@ core 入口直接注册 npm 依赖 `pi-compact-tools`，无需再单独安装其
 
 `authFetch` 登录态抓取默认关闭：仅在 `allowBrowserCookies: true` 且显式声明 host 白名单的 profile 时，`fetch_content` 的 `auth` 参数才能读取本机浏览器 Cookie，且不允许跨源重定向。
 
-## Subagent 面板快捷键
+## 子会话分工（有限度 Sub-agents）
 
-子 Agent 运行时会显示紧凑面板。导航列表的第一个项目固定是 **Main**，表示主对话和编辑器，不是一个子 Agent：选中 Main 后按 `Enter` 会回到主编辑器；选中子 Agent 后按 `Enter` 打开其全屏实时详情。
+子会话只在 **plan 已获用户确认、压缩完成后、实施规则下发前** 一次性派发，不在实施途中由模型随时调用。模型只有在出现明显分工（多个工作目录 / worktree、多个长耗时且可并行任务，或用户明确要求）时才会在 `plan submit` 里填写 `agents`；默认不派发，最多 4 个。分工随计划一起确认，并写入计划正文末尾的 `### 子会话分工` 与 frontmatter。
 
-| 场景 | 按键 | 操作 |
+- 每个子会话用 `SessionManager.forkFrom()` 从压缩后的主会话原生 fork，创建即写入会话名并挂在主会话 `parentSession` 下；首条消息包含已确认计划、子任务和目录边界。
+- 子会话由后台 `pi --mode rpc --session <文件>` 进程运行，主会话同时做自己的任务；子会话不能再派生子会话。
+- 子会话完成后自动结束进程，把结果以 follow-up 消息回传主会话；全部结果到齐并核对后再 `plan complete`。仍有运行中的子会话时 `plan complete` 会拒绝，`plan exit` 会先停止全部子会话。
+- 退出 Pi 会中断仍运行的子会话，但保留会话文件；恢复主会话不会自动重跑已派发的子会话。
+
+### Ctrl+R 与会话切换
+
+有子会话时，主会话忙碌也允许按 `Ctrl+R` 打开选择器；子会话文件会并入“当前项目”列表。选中由管理器持有的子会话会打开全屏实时视图，而不是替换主会话的 `switchSession`：
+
+| 位置 | 按键 | 操作 |
 |------|------|------|
-| 面板激活 | `Ctrl+[` | 选择上一个项目（仅 Kitty / CSI-u 等能区分该按键的终端） |
-| 面板激活 | `Ctrl+]` | 选择下一个项目；面板未激活时保留 Pi 编辑器原有的跳转行为 |
-| 面板激活 | `Ctrl+Shift+[` | 选择上一个项目的兼容回退按键 |
-| 面板激活 | `Ctrl+Shift+]` | 选择下一个项目的兼容回退按键 |
-| 面板激活 | `Enter` | Main 返回主编辑器；子 Agent 打开全屏详情 |
-| 面板激活 | `Ctrl+Shift+\` | 关闭子 Agent 面板 |
-| 全屏详情 | `↑` / `↓`、`PageUp` / `PageDown` | 滚动完整动态和工具调用 |
-| 全屏详情 | `Home` / `End` | 跳到开头；恢复到底部并自动跟随新消息 |
-| 全屏详情 | `F` | 切换自动跟随最新动态 |
-| 全屏详情 | `Escape` | 返回紧凑面板 |
+| 选择器 | `Enter` | 子会话打开实时视图；普通会话仍按原规则空闲切换 |
+| 实时视图 | `↑` / `↓`、`PageUp` / `PageDown`、`Home` / `End` | 滚动或跳转；默认跟随底部 |
+| 实时视图 | `Ctrl+F` | 切换自动跟随 |
+| 实时视图 | `Enter` | 运行中发送为 `steer`；已结束则重新拉起同一会话继续对话 |
+| 实时视图 | `Ctrl+C` | 中止该子会话当前运行 |
+| 实时视图 | `Ctrl+R` | 返回选择器继续切换 |
+| 实时视图 | `Escape` | 回到主会话 |
 
-全屏详情在位于底部时会自动跟随新消息；手动向上滚动时会暂停跟随，避免阅读中的内容被刷新打断。
+子会话需要用户确认的 `select` / `confirm` / `input` / `editor` 请求会串行转到当前主界面，标题带 `[子会话 名称]`；主会话有待处理确认时实时视图顶部会提示先按 `Escape` 返回。
 
-### 终端限制
+### HUD
 
-传统终端通常会把 `Ctrl+[` 编码成与 `Escape` 相同的字节，因此 TaroPi **不会**把原始 `Ctrl+[` 当作全局快捷键拦截，否则会破坏 Escape 的取消/返回行为。Kitty keyboard protocol、CSI-u（例如正确配置的 tmux）或 xterm `modifyOtherKeys` 能保留修饰键信息，此时可直接使用 `Ctrl+[`；无法区分时请使用 `Ctrl+Shift+[` 和 `Ctrl+Shift+]` 回退。`Ctrl+]` 同样只会在面板激活时被消费，日常编辑不受影响。
+`sub-agents` 子版块只在活跃子会话数量大于 0 时显示（最多 3 行），列出工作中数量、等待确认数量，以及前两个子会话的名称、状态、当前工具和耗时；全部完成或结束后返回空行并从 HUD 消失。
 
 ## 文件结构
 
@@ -252,7 +257,7 @@ TaroPi/
 │   ├── ask/              # /ask：界面显示原始输入，注入查证提示词，不改系统提示或 plan 状态
 │   ├── command-prompt/    # 指令注入消息：display:true 自定义消息，ui 只渲染原始输入/状态
 │   ├── ask-user-question/ # 内置中文 ask_user_question 扩展（两层 Schema + TUI 分栏预览 + RPC 降级）
-│   ├── sub-agents/       # subagent 工具（single / parallel / chain 派发）
+│   ├── sub-agents/       # 计划后有限度子会话：原生 fork、RPC 监督、实时视图与 HUD 版块
 │   ├── plan/             # /plan 三态、Markdown 检查点、工具流转与用户确认
 │   ├── preamble/         # 全局 PREAMBLE.md 角色替换与配置读取
 │   ├── permissions/      # 权限管控
@@ -262,7 +267,7 @@ TaroPi/
 │   └── ...
 ├── taropi-hud/            # 可独立安装的 HUD 宿主、协议与外部开发 API
 ├── taropi-plain/         # 纯文本资源：agents / skills
-    ├── agents/           # subagent 定义（scout / planner / developer / reviewer），会话启动时自动同步到 ~/.pi/agent/agents/
+    ├── agents/           # 旧 subagent 定义（当前计划后子会话不依赖这些文件）
     └── skills/           # 可发现的 skill（SKILL.md）
 ```
 

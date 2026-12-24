@@ -98,7 +98,7 @@ export const aliasStore = new ModelAliasStore();
 
 /**
  * 导出版本：根据 model 名称（如 "Aurum" / "Au"）解析为 "provider/id" 格式。
- * 供 sub-agent engine、plan 等模块使用。
+ * 供 plan、子会话等模块使用。
  */
 export function resolveModelAlias(modelName: string): string | undefined {
   return aliasStore.resolve(modelName);

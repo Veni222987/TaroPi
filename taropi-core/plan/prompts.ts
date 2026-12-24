@@ -1,3 +1,4 @@
+import { agentCoordinationText } from "../sub-agents/assignments.ts";
 import type { PlanConfig, WorkflowState } from "./types.ts";
 
 export const PLANNING_PROMPT = `进入计划制定阶段：调研、澄清并制定可执行计划。
@@ -11,6 +12,7 @@ export const PLANNING_PROMPT = `进入计划制定阶段：调研、澄清并制
   - \`### 验证方案\`：列出测试、类型检查、构建或人工核对项。
   - \`### 风险与取舍\`：说明潜在影响、兼容性、边界风险及应对方式（无则写无）。
 - 需求明确后调用 plan(action="submit", text=完整计划)，工具会询问真实用户。
+- 仅当出现明显分工（多个工作目录/worktree、多个长耗时且可并行任务，或用户明确要求）时，才在 plan submit 的 \`agents\` 参数中列出子会话：最多 4 个，每项写清 \`name\`、\`cwd\`、\`task\`，需要新建 worktree 时写 \`branch\`。\`cwd\` 不得复用主会话目录，除非任务明确为只读。主会话必须保留自己的任务，不要把全部工作交给子会话；默认不填 \`agents\`。子会话不能再派生子会话，若编辑器改动了计划末尾的 \`### 子会话分工\`，以提交的 \`agents\` 参数为准。
 - 用户要求退出时调用 plan(action="exit")；中断不等于退出。压缩或恢复后不确定阶段时调用 plan(action="status")。`;
 
 export const IMPLEMENTING_PROMPT = `计划已获用户确认，进入实施阶段。按已确认计划执行任务。
@@ -30,6 +32,7 @@ export function phaseMessage(state: WorkflowState, config: PlanConfig, skillBloc
 		state.task ? `原始任务：\n${state.task}` : "",
 		state.planFile ? `计划文件：${state.planFile.path}` : "",
 		state.phase === "idle" ? "" : `当前计划：\n${state.planText || "尚未提交"}`,
+		state.phase === "implementing" ? agentCoordinationText(state.agents, state.agentsDispatched) : "",
 		state.pendingLaunch ? "用户已确认，实施提示尚待送达；不要提前执行写操作。" : "",
 	].filter(Boolean).join("\n\n");
 }

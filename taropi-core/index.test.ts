@@ -13,7 +13,7 @@ const isolation = vi.hoisted(() => ({ agentDir: "" }));
 vi.mock("@earendil-works/pi-coding-agent", async (original) => ({
 	...await original<typeof import("@earendil-works/pi-coding-agent")>(), getAgentDir: () => isolation.agentDir,
 }));
-vi.mock("./sub-agents/index.js", () => ({ register: vi.fn() }));
+vi.mock("./sub-agents/index.ts", () => ({ registerSubAgents: vi.fn() }));
 vi.mock("./plan/index.js", () => ({ default: vi.fn() }));
 vi.mock("./archive/index.ts", () => ({ default: vi.fn() }));
 vi.mock("./permissions/index.js", () => ({ default: vi.fn() }));

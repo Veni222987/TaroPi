@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { parseStoredAgents } from "../sub-agents/assignments.ts";
 import { localMinute, safeFileNamePart } from "../title/file-name.ts";
 import type { PlanDocument, PlanFile, PlanMetadata, PlanStatus, WorkflowState } from "./types.ts";
 
@@ -74,8 +75,10 @@ export function renamePlanFile(cwd: string, file: PlanFile, planText: string): "
 export function savePlanFile(state: WorkflowState, status: PlanStatus, result?: string): boolean {
 	const file = state.planFile;
 	if (!file) return false;
+	const agents = state.agents?.length ? state.agents : undefined;
 	const metadata: PlanMetadata = { ...file.metadata, status, task: state.task,
-		adjustmentRounds: state.adjustmentRounds, pendingLaunch: state.pendingLaunch, updatedAt: new Date().toISOString(), skill: state.skill };
+		adjustmentRounds: state.adjustmentRounds, pendingLaunch: state.pendingLaunch, updatedAt: new Date().toISOString(), skill: state.skill,
+		agents, agentsDispatched: agents ? Boolean(state.agentsDispatched) : undefined };
 	const temporaryPath = `${file.path}.${randomUUID()}.tmp`;
 	try {
 		fs.mkdirSync(path.dirname(file.path), { recursive: true });
@@ -166,8 +169,15 @@ function readMetadata(content: string): PlanMetadata | undefined {
 		|| (data.pendingLaunch && data.status !== "implementing")
 		|| typeof data.createdAt !== "string" || !Number.isFinite(Date.parse(data.createdAt))
 		|| typeof data.updatedAt !== "string" || !Number.isFinite(Date.parse(data.updatedAt))) return undefined;
+	let agents: PlanMetadata["agents"];
+	if (data.agents !== undefined) {
+		agents = parseStoredAgents(data.agents);
+		if (!agents) return undefined;
+	}
+	if (data.agentsDispatched !== undefined && typeof data.agentsDispatched !== "boolean") return undefined;
 	return { schema: SCHEMA, sessionId: data.sessionId, status, task: data.task, adjustmentRounds: data.adjustmentRounds,
-		pendingLaunch: data.pendingLaunch, createdAt: data.createdAt, updatedAt: data.updatedAt, ...skillMetadata(data.skill) };
+		pendingLaunch: data.pendingLaunch, createdAt: data.createdAt, updatedAt: data.updatedAt, ...skillMetadata(data.skill),
+		...(agents ? { agents, agentsDispatched: Boolean(data.agentsDispatched) } : {}) };
 }
 
 function skillMetadata(value: unknown): Pick<PlanMetadata, "skill"> {

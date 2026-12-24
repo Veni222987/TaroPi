@@ -72,3 +72,62 @@ describe("快速恢复入口", () => {
     expect(ctx.switchSession).toHaveBeenCalledExactlyOnceWith("/other.jsonl");
   });
 });
+
+describe("子会话联动", () => {
+  function setupWithSubAgents() {
+    const api = { registerCommand: vi.fn<ExtensionAPI["registerCommand"]>(),
+      registerShortcut: vi.fn<ExtensionAPI["registerShortcut"]>(), sendUserMessage: vi.fn<ExtensionAPI["sendUserMessage"]>() };
+    const openView = vi.fn(async () => "main" as "main" | "picker");
+    const findRun = vi.fn((file: string) => file === "/child.jsonl" ? { id: "run-1" } : undefined);
+    const subAgents = { sessionFiles: () => ["/child.jsonl"], findRun, hasTrackedRuns: () => true, openView };
+    registerFastResume(api as unknown as ExtensionAPI, { subAgents });
+    const custom = vi.fn<() => Promise<string | undefined>>().mockResolvedValue(undefined);
+    const notify = vi.fn();
+    const ctx = { mode: "tui", hasUI: true, isIdle: vi.fn(() => true), hasPendingMessages: vi.fn(() => false),
+      ui: { custom, notify }, switchSession: vi.fn(),
+      sessionManager: { getSessionFile: () => "/live.jsonl", getCwd: () => "/project", getSessionDir: () => "/sessions" },
+    };
+    const command = () => api.registerCommand.mock.calls[0]![1].handler("", ctx as unknown as ExtensionCommandContext);
+    const shortcut = () => api.registerShortcut.mock.calls[0]![1].handler(ctx as never);
+    return { api, ctx, command, shortcut, custom, notify, openView, findRun };
+  }
+
+  it("有子会话时主会话忙碌仍可打开选择器，选中子会话直接打开实时视图", async () => {
+    const { ctx, shortcut, custom, openView, api, notify } = setupWithSubAgents();
+    ctx.isIdle.mockReturnValue(false);
+    custom.mockResolvedValueOnce("/child.jsonl");
+    await shortcut();
+    expect(custom).toHaveBeenCalledTimes(1);
+    expect(openView).toHaveBeenCalledWith(ctx, { id: "run-1" });
+    expect(api.sendUserMessage).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("忙碌时选中普通会话只提示等待，空闲时转交命令再切换", async () => {
+    const { ctx, shortcut, command, custom, api, notify } = setupWithSubAgents();
+    ctx.isIdle.mockReturnValue(false);
+    custom.mockResolvedValueOnce("/other.jsonl");
+    await shortcut();
+    expect(notify).toHaveBeenCalledWith("等待当前会话空闲后再切换", "info");
+    expect(api.sendUserMessage).not.toHaveBeenCalled();
+
+    ctx.isIdle.mockReturnValue(true);
+    custom.mockResolvedValueOnce("/other.jsonl");
+    await shortcut();
+    expect(api.sendUserMessage).toHaveBeenCalledExactlyOnceWith("/fast-resume", { expandPromptTemplates: true });
+    vi.mocked(stat).mockResolvedValueOnce({ isFile: () => true } as Awaited<ReturnType<typeof stat>>);
+    await command();
+    expect(ctx.switchSession).toHaveBeenCalledExactlyOnceWith("/other.jsonl");
+  });
+
+  it("命令选择子会话打开视图，视图返回 picker 时可继续选择", async () => {
+    const { ctx, command, custom, openView } = setupWithSubAgents();
+    custom.mockResolvedValueOnce("/child.jsonl");
+    openView.mockResolvedValueOnce("picker");
+    custom.mockResolvedValueOnce("/child.jsonl");
+    openView.mockResolvedValueOnce("main");
+    await command();
+    expect(openView).toHaveBeenCalledTimes(2);
+    expect(ctx.switchSession).not.toHaveBeenCalled();
+  });
+});

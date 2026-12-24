@@ -28,7 +28,7 @@ Run `/reload` or restart pi after installation.
 
 | Package | Description |
 |---------|-------------|
-| [`taropi-core`](./taropi-core/README.md) | Core bundle: global role text, subagents, permissions, web access, user questions, and the plan workflow |
+| [`taropi-core`](./taropi-core/README.md) | Core bundle: global role text, post-plan sub-agent sessions, permissions, web access, user questions, and the plan workflow |
 | [`taropi-hud`](./taropi-hud/README.md) | Extensible HUD host: status panel, `/hud-fresh`, and the external panel API |
 | [`taropi-plain`](./taropi-plain/skills) | Plain-text resources: agents and skills |
 | [`taropi-life`](./taropi-life/README.md) | Everyday skills, such as the Genshin daily check-in |

@@ -57,6 +57,15 @@ describe("懒更新加载", () => {
     await vi.waitFor(async () => expect([...await loadIndex(index)].map(([, row]) => row.name)).toEqual(["改名"]));
   });
 
+  it("当前项目范围并入指定子会话文件，即使子会话位于其他目录", async () => {
+    const parent = await put(projectDir(cwd), "parent", cwd);
+    const child = await put(projectDir(other), "worktree-child", other, parent);
+    await put(projectDir(other), "unrelated", other);
+    const sessions = await listFastSessions({ cwd, agentDir, scope: "current", extraPaths: [child] });
+    expect(sessions.map(({ id }) => id).sort()).toEqual(["parent", "worktree-child"]);
+    await vi.waitFor(async () => expect((await loadIndex(getFastResumeIndexPath(agentDir))).size).toBe(2));
+  });
+
   it("自定义目录的当前范围按 cwd 过滤，全局不混入默认目录", async () => {
     const sessionDir = join(agentDir, "custom");
     await put(sessionDir, "local", cwd);

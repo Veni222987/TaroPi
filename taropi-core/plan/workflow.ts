@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, InputEvent, InputEventResult } from "@earendil-works/pi-coding-agent";
 import { sendCommandPrompt, type CommandPromptDetails } from "../command-prompt/index.ts";
+import { renderAgentSection, stripAgentSection, validateAgentAssignments, withAgentSection } from "../sub-agents/assignments.ts";
 import { canCompactForPlan, runPrePlanCompact } from "./compact.ts";
 import { loadPlanConfig } from "./config.ts";
 import { createPlanFile, findActivePlan, hasPlanSteps, publishPlanFile, renamePlanFile, savePlanFile } from "./file.ts";
@@ -8,9 +9,31 @@ import { switchPlanModel } from "./runtime.ts";
 import { loadPlanSkillBlock, parsePlanInput } from "./skill.ts";
 import { generatePlanTitle } from "./title.ts";
 import { showPlanDecision, type PlanDecisionOptions } from "./tui.ts";
-import type { PlanConfig, PlanRequest, PlanResult, PlanStatus, WorkflowState } from "./types.ts";
+import type { AgentAssignment, PlanConfig, PlanRequest, PlanResult, PlanStatus, WorkflowState } from "./types.ts";
 
 export const PLAN_PHASE_MESSAGE = "taropi-plan-phase";
+
+export interface PlanSubAgentDispatchOptions {
+	assignments: AgentAssignment[];
+	parentSessionId: string;
+	parentSessionFile?: string;
+	parentCwd: string;
+	planText: string;
+	planFile?: string;
+	model?: string;
+}
+
+export interface PlanSubAgentRunSummary {
+	name: string;
+	status: string;
+	error?: string;
+}
+
+export interface PlanSubAgentCoordinator {
+	dispatch(options: PlanSubAgentDispatchOptions): Promise<readonly PlanSubAgentRunSummary[]>;
+	activeRuns(parentSessionId: string): readonly { name: string }[];
+	stopForSession(parentSessionId: string): Promise<void>;
+}
 const LAUNCH_STATUS = "🧭 plan 已进入实施阶段";
 
 // PlanWorkflow 管理会话检查点及一次性阶段启动，不接管每轮模型上下文。
@@ -25,20 +48,23 @@ export class PlanWorkflow {
 	private enteringCompacting = false;
 	private enteringCompactCancelled = false;
 	private warnedSkillUnavailable = false;
+	private dispatchReport = "";
 
-	constructor(private readonly pi: ExtensionAPI, private readonly render: () => void) {}
+	constructor(private readonly pi: ExtensionAPI, private readonly render: () => void, private readonly subAgents?: PlanSubAgentCoordinator) {}
 
 	// restore 从当前会话的 Markdown 恢复阶段，只提示而不发请求。
 	restore(ctx: ExtensionContext): void {
 		this.invalidate();
 		this.config = loadPlanConfig();
 		this.warnedSkillUnavailable = false;
+		this.dispatchReport = "";
 		const document = findActivePlan(ctx.cwd, ctx.sessionManager.getSessionId());
 		this.state = document ? {
 			phase: document.file.metadata.status === "implementing" ? "implementing" : "planning",
 			task: document.file.metadata.task, skill: document.file.metadata.skill,
 			planText: document.planText, planFile: document.file,
 			adjustmentRounds: document.file.metadata.adjustmentRounds, pendingLaunch: document.file.metadata.pendingLaunch,
+			agents: document.file.metadata.agents, agentsDispatched: document.file.metadata.agentsDispatched,
 		} : idleState();
 		if (document && Date.parse(ctx.sessionManager.getHeader()?.timestamp ?? "") > Date.parse(document.file.metadata.createdAt)) {
 			this.state.pendingLaunch = false;
@@ -49,7 +75,13 @@ export class PlanWorkflow {
 			return;
 		}
 		this.render();
-		if (document) ctx.ui.notify(`已恢复 plan：${this.state.phase === "planning" ? "计划中" : "实施中"}，输入任意内容继续`, "info");
+		if (document) {
+			ctx.ui.notify(`已恢复 plan：${this.state.phase === "planning" ? "计划中" : "实施中"}，输入任意内容继续`, "info");
+			const activeAgents = this.subAgents?.activeRuns(ctx.sessionManager.getSessionId()) ?? [];
+			if (this.state.phase === "implementing" && this.state.agents?.length && this.state.agentsDispatched && activeAgents.length === 0) {
+				ctx.ui.notify("子会话已在上次运行中派发，不会自动重跑；需要时查看已有子会话会话或重新提交计划", "info");
+			}
+		}
 	}
 
 	// invalidate 使会话退出、切换或新输入前的异步回调失效，磁盘检查点不清空。
@@ -61,6 +93,7 @@ export class PlanWorkflow {
 		this.enteringCompactCancelled = false;
 		this.autoLaunch = false;
 		this.launching = false;
+		this.dispatchReport = "";
 	}
 
 	// enter 仅供用户 /plan 调用，标题生成与首次排他创建成功后才进入 planning。
@@ -146,11 +179,16 @@ export class PlanWorkflow {
 		if (request.action === "status") return { text: this.activePhaseMessage(ctx) };
 		if (this.state.phase === "idle") throw new Error("只有用户执行 /plan 才能进入计划流程");
 		if (signal?.aborted) return { text: "计划操作已取消，检查点保持不变；等待用户输入。", terminate: true };
-		if (request.action === "submit") return this.submit(request.text ?? "", ctx, signal);
+		if (request.action === "submit") return this.submit(request.text ?? "", ctx, signal, request.agents);
 		if (request.action === "complete" && (this.state.phase !== "implementing" || this.state.pendingLaunch)) {
 			throw new Error("只有已启动的实施阶段可以完成");
 		}
 		if (request.action === "complete" && !request.text?.trim()) throw new Error("complete 需要结果、验证和风险摘要");
+		if (request.action === "complete") {
+			const active = this.subAgents?.activeRuns(ctx.sessionManager.getSessionId()) ?? [];
+			if (active.length > 0) throw new Error(`仍有子会话运行中：${active.map((run) => `「${run.name}」`).join("、")}；等待完成核对或先退出 plan 停止全部子会话`);
+		}
+		if (request.action === "exit") await this.subAgents?.stopForSession(ctx.sessionManager.getSessionId());
 		const status = request.action === "complete" ? "completed" : "exited";
 		this.state.pendingLaunch = false;
 		this.save(ctx, status, request.text);
@@ -215,20 +253,27 @@ export class PlanWorkflow {
 		const generation = this.generation;
 		await switchPlanModel(this.pi, ctx, this.config.implementing.model);
 		if (generation !== this.generation) return { action: "handled" };
+		await this.dispatchAgents(ctx, generation);
+		if (generation !== this.generation) return { action: "handled" };
 		this.state.pendingLaunch = false;
 		this.save(ctx);
 		// 只追加规则，不另开一轮；当前这条用户输入保持原文并接着发送。
 		this.sendPhase(this.activePhaseMessage(ctx), { status: LAUNCH_STATUS }, { triggerTurn: false });
+		this.dispatchReport = "";
 		return undefined;
 	}
 
-	private async submit(text: string, ctx: ExtensionContext, signal?: AbortSignal): Promise<PlanResult> {
+	private async submit(text: string, ctx: ExtensionContext, signal?: AbortSignal, agents?: AgentAssignment[]): Promise<PlanResult> {
 		if (this.state.phase !== "planning") throw new Error("只有计划阶段可以 submit");
 		if (!hasPlanSteps(text)) throw new Error("submit 需要包含编号步骤的完整计划");
-		this.persistPlanText(ctx, text);
+		const assignments = validateAgentAssignments(agents, ctx.cwd);
+		this.state.agents = assignments.length ? assignments : undefined;
+		this.state.agentsDispatched = assignments.length ? false : undefined;
+		this.persistPlanText(ctx, withAgentSection(text, assignments));
 		const generation = this.generation;
 		const decisionOptions: PlanDecisionOptions = {
 			file: this.state.planFile,
+			agents: this.state.agents,
 			planText: this.state.planText,
 			signal,
 			getPlanText: () => this.state.planText,
@@ -262,22 +307,62 @@ export class PlanWorkflow {
 		if (!ctx.isIdle() || ctx.hasPendingMessages()) { this.launching = false; return; }
 		await switchPlanModel(this.pi, ctx, this.config.implementing.model);
 		if (generation !== this.generation || !this.state.pendingLaunch || this.launchCancelled) return;
+		await this.dispatchAgents(ctx, generation);
+		if (generation !== this.generation || !this.state.pendingLaunch || this.launchCancelled) return;
 		this.state.pendingLaunch = false;
 		this.save(ctx);
 		this.sendPhase(this.activePhaseMessage(ctx), { status: LAUNCH_STATUS }, { deliverAs: "followUp", triggerTurn: true });
+		this.dispatchReport = "";
+	}
+
+	// dispatchAgents 在切换实施模型后、下发实施规则前一次性派发子会话，并先落盘防重复。
+	private async dispatchAgents(ctx: ExtensionContext, generation: number): Promise<void> {
+		const agents = this.state.agents;
+		if (!agents?.length || this.state.agentsDispatched) return;
+		this.state.agentsDispatched = true;
+		this.save(ctx);
+		if (!this.subAgents) {
+			this.dispatchReport = "子会话管理器未启用，未派发子会话";
+			return;
+		}
+		try {
+			const runs = await this.subAgents.dispatch({
+				assignments: agents, parentSessionId: ctx.sessionManager.getSessionId(),
+				parentSessionFile: ctx.sessionManager.getSessionFile(), parentCwd: ctx.cwd,
+				planText: this.state.planText, planFile: this.state.planFile?.path,
+				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+			});
+			if (generation !== this.generation) return;
+			const failed = runs.filter((run) => run.status === "failed");
+			const lines: string[] = [];
+			if (runs.length > 0) lines.push(`子会话派发结果：${runs.map((run) => `「${run.name}」${statusLabel(run.status)}`).join("、")}`);
+			if (failed.length > 0) {
+				lines.push(`派发失败：${failed.map((run) => `「${run.name}」${run.error ?? "未知原因"}`).join("；")}`);
+				for (const run of failed) ctx.ui.notify(`子会话「${run.name}」派发失败：${run.error ?? "未知原因"}`, "warning");
+			}
+			this.dispatchReport = lines.join("\n");
+		} catch (error) {
+			if (generation !== this.generation) return;
+			this.dispatchReport = `子会话派发失败：${error instanceof Error ? error.message : String(error)}`;
+			ctx.ui.notify(this.dispatchReport, "warning");
+		}
 	}
 
 	private activePhaseMessage(ctx: ExtensionContext): string {
 		const { phase, skill } = this.state;
+		let content: string;
 		if (phase !== "idle" && skill) {
 			const loaded = loadPlanSkillBlock(this.pi, skill);
-			if ("block" in loaded) return phaseMessage(this.state, this.config, loaded.block);
-			if (!this.warnedSkillUnavailable) {
-				this.warnedSkillUnavailable = true;
-				ctx.ui.notify(`${loaded.message}，继续当前 plan`, "warning");
+			if ("block" in loaded) content = phaseMessage(this.state, this.config, loaded.block);
+			else {
+				if (!this.warnedSkillUnavailable) {
+					this.warnedSkillUnavailable = true;
+					ctx.ui.notify(`${loaded.message}，继续当前 plan`, "warning");
+				}
+				content = phaseMessage(this.state, this.config);
 			}
-		}
-		return phaseMessage(this.state, this.config);
+		} else content = phaseMessage(this.state, this.config);
+		return this.dispatchReport ? `${content}\n\n${this.dispatchReport}` : content;
 	}
 
 	private shouldCompactForPlan(ctx: ExtensionCommandContext): boolean {
@@ -315,7 +400,15 @@ export class PlanWorkflow {
 			ctx.ui.notify("编辑后的计划缺少编号步骤，已保留原计划", "warning");
 			return;
 		}
-		this.persistPlanText(ctx, edited);
+		const base = stripAgentSection(edited);
+		const canonical = withAgentSection(base, this.state.agents ?? []);
+		if (this.state.agents?.length) {
+			const expected = renderAgentSection(this.state.agents).trim();
+			if (edited.includes("### 子会话分工") && !edited.includes(expected)) {
+				ctx.ui.notify("子会话分工由提交的 agents 参数决定，编辑器中的分工改动已忽略", "warning");
+			}
+		}
+		this.persistPlanText(ctx, canonical);
 		ctx.ui.notify("计划内容已更新", "info");
 	}
 
@@ -325,6 +418,14 @@ export class PlanWorkflow {
 		this.render();
 		return saved;
 	}
+}
+
+function statusLabel(status: string): string {
+	if (status === "running") return "运行中";
+	if (status === "waiting") return "等待确认";
+	if (status === "completed") return "已完成";
+	if (status === "interrupted") return "已中止";
+	return "失败";
 }
 
 function idleState(): WorkflowState {

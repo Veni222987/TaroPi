@@ -18,6 +18,8 @@ interface ListOptions {
   agentDir?: string;
   onProgress?: SessionListProgress;
   signal?: AbortSignal;
+  /** 当前主会话派发的子会话文件；即使位于其他目录或 worktree 也并入当前项目列表。 */
+  extraPaths?: readonly string[];
 }
 
 // listFastSessions 只在打开选择器或切换浏览范围时发现文件、校验索引并更新变动项。
@@ -35,7 +37,8 @@ export async function listFastSessions(options: ListOptions): Promise<SessionInf
     loadIndex(indexPath), scope === "current" || custom ? [sessionDir] : listProjectDirs(root),
   ]);
   const listings = await mapConcurrent(dirs, listSessionFiles, signal);
-  const paths = listings.flatMap((listing) => listing.paths);
+  const extraSet = new Set((options.extraPaths ?? []).filter(Boolean).map((file) => resolve(file)));
+  const paths = [...new Set([...listings.flatMap((listing) => listing.paths), ...extraSet])];
   const snapshots = (await mapConcurrent(paths, async (path) => {
     const stats = await stat(path).catch(() => undefined);
     return stats?.isFile() ? { path, stats } : undefined;
@@ -51,7 +54,7 @@ export async function listFastSessions(options: ListOptions): Promise<SessionInf
       : await scanSessionMetadata(path, stats, previous, signal);
     signal?.throwIfAborted();
     if (result?.cacheable) upserts.set(path, result.record);
-    if (result && (scope === "all" || !custom || cwdMatches(result.record.cwd, cwd))) {
+    if (result && (scope === "all" || extraSet.has(path) || !custom || cwdMatches(result.record.cwd, cwd))) {
       sessions.push(toSessionInfo(path, result.record));
     }
     loaded++;
