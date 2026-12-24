@@ -24,6 +24,7 @@ export interface ChildRpcClient {
 	steer(message: string): Promise<{ disposition: string }>;
 	abort(): Promise<void>;
 	getMessages(): Promise<unknown[]>;
+	getState?(): Promise<Record<string, unknown>>;
 	respondExtensionUi(id: string, response: Record<string, unknown>): void;
 	terminate(graceMs?: number): Promise<void>;
 }
@@ -311,6 +312,29 @@ export class SubAgentManager {
 		} catch {
 			return [];
 		}
+	}
+
+	// getThinkingLevel 读取子会话思考等级：运行中走 RPC，结束后读会话文件，失败回退 off。
+	async getThinkingLevel(runId: string): Promise<string> {
+		const managed = this.runs.get(runId);
+		if (!managed) return "off";
+		if (managed.client && !managed.client.isExited && typeof managed.client.getState === "function") {
+			try {
+				const state = await managed.client.getState();
+				if (typeof state.thinkingLevel === "string" && state.thinkingLevel) return state.thinkingLevel;
+			} catch {
+				/* 回退到会话文件。 */
+			}
+		}
+		if (managed.run.sessionFile && existsSync(managed.run.sessionFile)) {
+			try {
+				const context = SessionManager.open(managed.run.sessionFile).buildSessionContext();
+				if (typeof context.thinkingLevel === "string" && context.thinkingLevel) return context.thinkingLevel;
+			} catch {
+				/* 使用 off。 */
+			}
+		}
+		return "off";
 	}
 
 	private createRun(assignment: AgentAssignment, options: DispatchOptions): ManagedRun {

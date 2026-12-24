@@ -44,10 +44,13 @@ describe("core 收编 compact-tools", () => {
 			setActiveTools: vi.fn(), setModel: vi.fn(), setThinkingLevel: vi.fn(), appendEntry: vi.fn(), sendMessage: vi.fn(), sendUserMessage: vi.fn(),
 		};
 		registerTaroPi(api as unknown as ExtensionAPI);
-		expect(registerCompactTools).toHaveBeenCalledExactlyOnceWith(api);
-		expect(registerAutoCompact).toHaveBeenCalledExactlyOnceWith(api);
-		expect(registerAsk).toHaveBeenCalledExactlyOnceWith(api);
-		expect(registerFastResume).toHaveBeenCalledExactlyOnceWith(api);
+		// 各模块收到同一个记录渲染注册的包装入口，调用仍转发到原始扩展 API。
+		const passed = (registerCompactTools as unknown as { mock: { calls: Array<[ExtensionAPI]> } }).mock.calls[0]![0];
+		expect(passed).not.toBe(api);
+		expect(registerCompactTools).toHaveBeenCalledTimes(1);
+		expect(registerAutoCompact).toHaveBeenCalledExactlyOnceWith(passed);
+		expect(registerAsk).toHaveBeenCalledExactlyOnceWith(passed);
+		expect(registerFastResume).toHaveBeenCalledExactlyOnceWith(passed);
 		expect(api.registerToolRenderer).toHaveBeenCalledTimes(1);
 		for (const method of [api.registerTool, api.setActiveTools, api.setModel, api.setThinkingLevel, api.appendEntry, api.sendMessage, api.sendUserMessage]) expect(method).not.toHaveBeenCalled();
 		expect(fs.readdirSync(isolation.agentDir)).toEqual([]);

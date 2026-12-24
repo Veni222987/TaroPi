@@ -45,6 +45,8 @@ class FakeClient implements ChildRpcClient {
 	}
 	async abort(): Promise<void> { this.aborted++; }
 	async getMessages(): Promise<unknown[]> { return this.messages; }
+	state: Record<string, unknown> = {};
+	async getState(): Promise<Record<string, unknown>> { return this.state; }
 	respondExtensionUi(id: string, response: Record<string, unknown>): void {
 		this.responses.push({ id, response });
 	}
@@ -328,6 +330,25 @@ describe("子会话运行管理", () => {
 		expect(renders).toBe(4);
 		vi.advanceTimersByTime(5_000);
 		expect(renders).toBe(4);
+	});
+
+	it("读取子会话思考等级：运行中走 RPC，结束后读会话文件，缺失回退 off", async () => {
+		const runs = await manager.dispatch({
+			assignments: [assignment("后端", path.join(root, "backend"))],
+			parentSessionId: "parent-1", parentSessionFile: parentFile, parentCwd: root, planText: "计划",
+		});
+		const run = runs[0]!;
+		const client = clients[0]!.client;
+		client.state = { thinkingLevel: "high" };
+		await expect(manager.getThinkingLevel(run.id)).resolves.toBe("high");
+
+		client.state = {};
+		fs.appendFileSync(run.sessionFile!, `${JSON.stringify({
+			type: "thinking_level_change", id: "tl-1", parentId: null,
+			timestamp: new Date().toISOString(), thinkingLevel: "medium",
+		})}\n`);
+		await expect(manager.getThinkingLevel(run.id)).resolves.toBe("medium");
+		await expect(manager.getThinkingLevel("missing")).resolves.toBe("off");
 	});
 
 	it("构造子会话提示包含计划与目录边界，提取最后助手文本", () => {

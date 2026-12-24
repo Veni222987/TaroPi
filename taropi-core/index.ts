@@ -14,33 +14,36 @@ import { register as registerPreamble } from "./preamble/index.ts";
 import { registerAutoCompact } from "./auto-compact/index.ts";
 import { registerFastResume } from "./fast-resume/index.ts";
 import { openSubAgentView } from "./sub-agents/view.ts";
+import { RenderRegistry, wrapPiWithRegistry } from "./sub-agents/render-registry.ts";
 
 // registerTaroPi 注册 TaroPi 核心扩展。
 export default function registerTaroPi(pi: ExtensionAPI): void {
-  registerHudFeature(pi);
-  registerPreamble(pi);
+  const registry = new RenderRegistry();
+  const wrappedPi = wrapPiWithRegistry(pi, registry);
+  registerHudFeature(wrappedPi);
+  registerPreamble(wrappedPi);
 
-  const subAgents = registerSubAgents(pi);
-  registerAskUserQuestion(pi);
-  registerAsk(pi);
-  if (subAgents) registerPlan(pi, subAgents);
-  else registerPlan(pi);
-  registerArchive(pi);
+  const subAgents = registerSubAgents(wrappedPi);
+  registerAskUserQuestion(wrappedPi);
+  registerAsk(wrappedPi);
+  if (subAgents) registerPlan(wrappedPi, subAgents);
+  else registerPlan(wrappedPi);
+  registerArchive(wrappedPi);
   if (subAgents) {
-    registerFastResume(pi, {
+    registerFastResume(wrappedPi, {
       subAgents: {
         sessionFiles: () => subAgents.sessionFilesForCurrent(),
         findRun: (sessionPath) => subAgents.findRunBySessionFile(sessionPath),
         hasTrackedRuns: () => subAgents.hasTrackedRuns(),
-        openView: (ctx, run) => openSubAgentView(ctx, subAgents, (run as { id: string }).id),
+        openView: (ctx, run) => openSubAgentView(ctx, subAgents, (run as { id: string }).id, { registry }),
       },
     });
   } else {
-    registerFastResume(pi);
+    registerFastResume(wrappedPi);
   }
-  registerPermissions(pi);
-  registerWebAccess(pi);
-  registerModelAlias(pi);
-  registerAutoCompact(pi);
-  registerCompactTools(pi);
+  registerPermissions(wrappedPi);
+  registerWebAccess(wrappedPi);
+  registerModelAlias(wrappedPi);
+  registerAutoCompact(wrappedPi);
+  registerCompactTools(wrappedPi);
 }
