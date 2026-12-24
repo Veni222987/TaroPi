@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { createEventBus, CURRENT_SESSION_VERSION, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { HUD_EVENTS } from "taropi-hud/protocol";
 import { hudTheme } from "taropi-hud/theme";
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerSubAgentHud } from "./hud.ts";
 import {
@@ -92,6 +93,18 @@ function createCtx(sessionId = "parent-1"): ExtensionContext {
 			input: vi.fn(async () => "输入"), editor: vi.fn(async () => "编辑"),
 		},
 	} as unknown as ExtensionContext;
+}
+
+type TestHudProvider = {
+	render: (state: { value: undefined; status: "idle" }, theme: typeof hudTheme, width: number) => string[];
+};
+
+function captureHudProviders(target: ExtensionAPI): Map<string, TestHudProvider> {
+	const providers = new Map<string, TestHudProvider>();
+	(target.events as unknown as { on: (event: string, listener: (value: { provider: { key: string } }) => void) => void }).on(HUD_EVENTS.register, (value) => {
+		providers.set(value.provider.key, value.provider as unknown as TestHudProvider);
+	});
+	return providers;
 }
 
 function createManager(overrides: Partial<SubAgentManagerDeps> = {}): SubAgentManager {
@@ -254,11 +267,75 @@ describe("子会话运行管理", () => {
 		await vi.waitFor(() => expect(manager.getRun(crashed[0]!.id)?.status).toBe("failed"));
 	});
 
+	it("HUD 单行横向显示全部子会话，等待确认带后缀", async () => {
+		const providers = captureHudProviders(api);
+		const hudRender = registerSubAgentHud(api, manager);
+		manager.setHudRender(hudRender);
+		const runs = await manager.dispatch({
+			assignments: [assignment("豪放派", root), assignment("婉约派", root), assignment("诙谐派", root), assignment("记录", root)],
+			parentSessionId: "parent-1", parentSessionFile: parentFile, parentCwd: root, planText: "计划",
+		});
+		const render = (): string[] => providers.get("sub-agents")!.render({ value: undefined, status: "idle" }, hudTheme, 67);
+		let lines = render();
+		expect(lines).toHaveLength(1);
+		expect(stripTerminalSequences(lines[0]!)).toMatch(/^SubAgent: 豪放派-\d+s \| 婉约派-\d+s \| 诙谐派-\d+s \| 记录-\d+s$/);
+
+		vi.mocked(ctx.ui.select).mockImplementationOnce(() => new Promise<never>(() => undefined));
+		clients[1]!.client.emitEvent({ type: "extension_ui_request", id: "ui-1", method: "select", title: "允许命令?", options: ["允许", "拒绝"] });
+		await vi.waitFor(() => expect(manager.getRun(runs[1]!.id)?.status).toBe("waiting"));
+		lines = render();
+		expect(lines).toHaveLength(1);
+		expect(stripTerminalSequences(lines[0]!)).toContain("婉约派-");
+		expect(stripTerminalSequences(lines[0]!)).toContain("(待确认)");
+		expect(lines[0]).toContain(hudTheme.PINK);
+	});
+
+	it("HUD 超宽时均匀截短名称并保留耗时", async () => {
+		const providers = captureHudProviders(api);
+		registerSubAgentHud(api, manager);
+		await manager.dispatch({
+			assignments: [assignment("一二三四五六七八九十一二三四五六七八九十", root), assignment("甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸", root)],
+			parentSessionId: "parent-1", parentSessionFile: parentFile, parentCwd: root, planText: "计划",
+		});
+		const line = providers.get("sub-agents")!.render({ value: undefined, status: "idle" }, hudTheme, 30)[0]!;
+		expect(visibleWidth(line)).toBeLessThanOrEqual(30);
+		const plain = stripTerminalSequences(line);
+		expect(plain).toContain("…");
+		expect(plain.match(/-\d+s/g)).toHaveLength(2);
+		expect(plain).not.toContain("一二三四");
+	});
+
+	it("HUD 活跃期间每秒重绘，归零后停止", () => {
+		vi.useFakeTimers();
+		const testApi = createApi();
+		const providers = captureHudProviders(testApi);
+		let renders = 0;
+		testApi.events.on(HUD_EVENTS.render, () => {
+			renders++;
+			for (const provider of providers.values()) provider.render({ value: undefined, status: "idle" }, hudTheme, 67);
+		});
+		const active = [{ id: "a", name: "后端", cwd: root, task: "任务", parentSessionId: "parent-1", status: "running", startedAt: Date.now() }];
+		const stub = { getActiveRuns: () => active } as unknown as SubAgentManager;
+		const hudRender = registerSubAgentHud(testApi, stub);
+		hudRender();
+		expect(renders).toBe(1);
+		vi.advanceTimersByTime(1_000);
+		expect(renders).toBe(2);
+		vi.advanceTimersByTime(1_000);
+		expect(renders).toBe(3);
+		active.length = 0;
+		vi.advanceTimersByTime(1_000);
+		expect(renders).toBe(4);
+		vi.advanceTimersByTime(5_000);
+		expect(renders).toBe(4);
+	});
+
 	it("构造子会话提示包含计划与目录边界，提取最后助手文本", () => {
 		const assignments = [assignment("后端", "/repo/backend", "实现接口"), assignment("前端", "/repo/frontend", "实现页面")];
 		const prompt = buildChildInitialPrompt(assignments[0]!, "计划正文", assignments);
 		expect(prompt).toContain("工作目录：/repo/backend");
-		expect(prompt).toContain("其他子会话目录：「前端」/repo/frontend");
+		expect(prompt).toContain("其他子会话分工：「前端」实现页面");
+		expect(prompt).toContain("只修改你任务范围内的文件，不回滚、暂存或提交别人的改动，不跑全仓格式化");
 		expect(prompt).toContain("实现接口");
 		expect(extractLastAssistantText([{ role: "assistant", content: [{ type: "text", text: "旧" }] }, { role: "user", content: "问" }, { role: "assistant", content: [{ type: "text", text: "新" }] }])).toBe("新");
 	});

@@ -28,7 +28,7 @@ function decisionTitle(file?: PlanFile, agents?: readonly AgentAssignment[]): st
 	return [
 		"计划已生成，如何继续？",
 		`计划文件: ${file?.path ?? "未保存"}`,
-		...(agents?.length ? ["子会话分工（确认并压缩后派发）：", ...agents.map((agent) => `- ${agent.name}: ${agent.cwd}${agent.branch ? ` (${agent.branch})` : ""}`)] : []),
+		...(agents?.length ? [`子会话（确认并压缩后派发）：${agents.map((agent) => (agent.branch ? `${agent.name}（${agent.branch}）` : agent.name)).join("、")}`] : []),
 		"选择“使用编辑器打开”可查看或编辑计划；选择“补充内容”后返回主输入框；“暂不决定”保留计划并等待。",
 	].join("\n");
 }

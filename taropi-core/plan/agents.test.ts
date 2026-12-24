@@ -67,19 +67,23 @@ const userInput = (text: string): InputEvent => ({ type: "input", source: "inter
 const agent = { name: "后端", cwd: "/repo/backend", task: "实现接口", branch: "feat/api" };
 
 describe("plan 携带子会话分工", () => {
-	it("校验 agents，确认框列出名称与目录，计划文件保存分工", async () => {
+	it("校验 agents，确认框只列名称与分支，计划文件保存分工", async () => {
 		const { workflow, ctx, select, cwd } = setup();
 		await workflow.enter("多端任务", ctx);
-		await expect(workflow.dispatch({ action: "submit", text: PLAN, agents: [{ name: "后端", cwd, task: "修改同一目录" }] }, ctx)).rejects.toThrow("主会话目录");
-		const result = await workflow.dispatch({ action: "submit", text: PLAN, agents: [agent] }, ctx);
+		const sameDir = { name: "记录", cwd, task: "写文档" };
+		const result = await workflow.dispatch({ action: "submit", text: PLAN, agents: [sameDir, agent] }, ctx);
 		expect(result.terminate).toBe(true);
-		expect(workflow.state).toMatchObject({ phase: "implementing", pendingLaunch: true, agents: [agent], agentsDispatched: false });
-		expect(select.mock.calls.at(-1)?.[0]).toContain("后端: /repo/backend (feat/api)");
+		expect(workflow.state).toMatchObject({ phase: "implementing", pendingLaunch: true, agents: [sameDir, agent], agentsDispatched: false });
+		const title = select.mock.calls.at(-1)?.[0] ?? "";
+		const agentLine = title.split("\n").find((line) => line.startsWith("子会话（确认并压缩后派发）："));
+		expect(agentLine).toBe("子会话（确认并压缩后派发）：记录、后端（feat/api）");
+		expect(agentLine).not.toContain("/repo/backend");
 		const file = workflow.state.planFile!;
 		const content = fs.readFileSync(file.path, "utf8");
 		expect(content).toContain("### 子会话分工");
+		expect(content).toContain("- **记录**：写文档");
 		expect(content).toContain("agents: [");
-		expect(findActivePlan(cwd, "session-a")?.file.metadata).toMatchObject({ agents: [agent], agentsDispatched: false });
+		expect(findActivePlan(cwd, "session-a")?.file.metadata).toMatchObject({ agents: [sameDir, agent], agentsDispatched: false });
 		expect(findActivePlan(cwd, "session-a")?.planText).toContain("### 子会话分工");
 	});
 

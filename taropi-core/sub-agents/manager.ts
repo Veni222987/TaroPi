@@ -88,7 +88,7 @@ export async function ensureWorktree(assignment: AgentAssignment, parentCwd: str
 	}
 }
 
-// buildChildInitialPrompt 把压缩摘要继承、计划、子任务与目录边界写进子会话首条消息。
+// buildChildInitialPrompt 把压缩摘要继承、计划、子任务与分工边界写进子会话首条消息。
 export function buildChildInitialPrompt(
 	assignment: AgentAssignment,
 	planText: string,
@@ -98,8 +98,9 @@ export function buildChildInitialPrompt(
 	return [
 		`你是主会话派发的子会话「${assignment.name}」。`,
 		`工作目录：${assignment.cwd}${assignment.branch ? `（分支 ${assignment.branch}）` : ""}`,
-		"本次上下文继承自主会话压缩后的会话；不要再派发子会话，也不要修改其他子会话的工作目录。",
-		others.length > 0 ? `其他子会话目录：${others.map((item) => `「${item.name}」${item.cwd}`).join("、")}` : "",
+		"本次上下文继承自主会话压缩后的会话；不要再派发子会话，也不要改动其他子会话负责的范围。",
+		others.length > 0 ? `其他子会话分工：${others.map((item) => `「${item.name}」${item.task}`).join("；")}` : "",
+		"只修改你任务范围内的文件，不回滚、暂存或提交别人的改动，不跑全仓格式化。",
 		"",
 		"## 已确认计划",
 		planText.trim() || "（计划正文为空，按下面的子任务执行）",

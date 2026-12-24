@@ -8,7 +8,7 @@ const main = "/repo/app";
 const plan = "计划标题：任务\n\n### 方案总览\n内容\n\n1. 步骤\n";
 
 describe("子会话分工校验", () => {
-	it("默认不派发，规范化路径并限制数量、名称与目录", () => {
+	it("默认不派发，规范化路径并限制数量、名称与分支", () => {
 		expect(validateAgentAssignments(undefined, main)).toEqual([]);
 		const agents = validateAgentAssignments([
 			{ name: " 后端 ", cwd: "../backend", task: "实现接口", branch: " feat/api " },
@@ -21,10 +21,33 @@ describe("子会话分工校验", () => {
 		expect(() => validateAgentAssignments(Array.from({ length: MAX_AGENTS + 1 }, (_, i) => ({ name: `a${i}`, cwd: `/repo/${i}`, task: "x" })), main)).toThrow("最多");
 		expect(() => validateAgentAssignments([{ name: "x", cwd: "/repo/one", task: "a" }, { name: "x", cwd: "/repo/two", task: "b" }], main)).toThrow("重复");
 		expect(() => validateAgentAssignments([{ name: "一二三四五六七八九十一二三四五六七八九十一", cwd: "/repo/one", task: "a" }], main)).toThrow("20");
-		expect(() => validateAgentAssignments([{ name: "x", cwd: "/repo/one", task: "a" }, { name: "y", cwd: "/repo/one", task: "b" }], main)).toThrow("工作目录重复");
-		expect(() => validateAgentAssignments([{ name: "x", cwd: main, task: "修改文件" }], main)).toThrow("主会话目录");
-		expect(validateAgentAssignments([{ name: "x", cwd: main, task: "只读检查" }], main)[0]?.cwd).toBe(main);
 		expect(() => validateAgentAssignments([{ name: "x", cwd: "/repo/one", task: "a", branch: "-bad" }], main)).toThrow("分支名");
+	});
+	it("cwd 缺省为主会话目录，允许同目录写任务并共用目录", () => {
+		const agents = validateAgentAssignments([
+			{ name: "记录", task: "写文档" },
+			{ name: "后端", cwd: main, task: "实现接口" },
+			{ name: "前端", cwd: "/repo/one", task: "实现页面" },
+			{ name: "测试", cwd: "/repo/one", task: "写测试" },
+		], main);
+		expect(agents).toEqual([
+			{ name: "记录", cwd: main, task: "写文档" },
+			{ name: "后端", cwd: main, task: "实现接口" },
+			{ name: "前端", cwd: "/repo/one", task: "实现页面" },
+			{ name: "测试", cwd: "/repo/one", task: "写测试" },
+		]);
+	});
+	it("branch 不能配主会话目录，同目录不能配不同 branch", () => {
+		expect(() => validateAgentAssignments([{ name: "x", cwd: main, task: "a", branch: "feat/a" }], main)).toThrow("branch");
+		expect(() => validateAgentAssignments([{ name: "x", task: "a", branch: "feat/a" }], main)).toThrow("branch");
+		expect(() => validateAgentAssignments([
+			{ name: "x", cwd: "/repo/one", task: "a", branch: "feat/a" },
+			{ name: "y", cwd: "/repo/one", task: "b", branch: "feat/b" },
+		], main)).toThrow("branch 必须一致");
+		expect(validateAgentAssignments([
+			{ name: "x", cwd: "/repo/one", task: "a", branch: "feat/a" },
+			{ name: "y", cwd: "/repo/one", task: "b", branch: "feat/a" },
+		], main)).toHaveLength(2);
 	});
 });
 
@@ -39,6 +62,17 @@ describe("计划正文中的分工小节", () => {
 		expect(stripAgentSection(withSection)).toBe(plan.trimEnd());
 		expect(withAgentSection(withSection, [])).toBe(plan.trimEnd());
 		expect(renderAgentSection([])).toBe("");
+	});
+	it("与主会话同目录时不写目录，独立目录仍写出路径与分支", () => {
+		const agents = [
+			{ name: "记录", cwd: main, task: "写文档" },
+			{ name: "后端", cwd: "/repo/backend", task: "实现接口", branch: "feat/api" },
+		];
+		const section = renderAgentSection(agents, main);
+		expect(section).toContain("- **记录**：写文档");
+		expect(section).not.toContain(`- **记录**（\`${main}\``);
+		expect(section).toContain("- **后端**（`/repo/backend`，分支 `feat/api`）：实现接口");
+		expect(withAgentSection(plan, agents, main)).toContain(section);
 	});
 	it("恢复元数据时拒绝非法分工", () => {
 		const agents = [{ name: "后端", cwd: "/repo/backend", task: "实现接口" }];

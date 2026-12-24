@@ -5,8 +5,8 @@ import type { PlanWorkflow } from "./workflow.ts";
 
 const AGENT_PARAMETERS = Type.Object({
 	name: Type.String({ description: "子会话名称，最多 20 个字符，分发时立即用于会话命名和切换" }),
-	cwd: Type.String({ description: "子会话工作目录，可相对主会话目录；需要独立 worktree 时配合 branch" }),
-	task: Type.String({ description: "交给该子会话的独立任务与边界" }),
+	cwd: Type.Optional(Type.String({ description: "子会话工作目录，可相对主会话目录；缺省为主会话目录，可与主会话及其他子会话共用" })),
+	task: Type.String({ description: "交给该子会话的独立任务与边界；共用目录时写明负责的文件或模块及不能碰的范围" }),
 	branch: Type.Optional(Type.String({ description: "cwd 不存在时据此创建 git worktree 的分支名" })),
 });
 
@@ -23,7 +23,7 @@ export function registerPlanTool(pi: ExtensionAPI, workflow: PlanWorkflow): void
 		label: "Plan",
 		description: "管理由用户 /plan 启动的三态工作流：status 查询状态和规则；submit 提交完整计划并由真实用户选择实施、回主输入框补充或暂不决定，后两者停止本轮并保持计划中等待用户；存在明显分工时可同时提交 agents 子会话分工数组，用户确认并压缩上下文后、实施规则下发前一次性派发并命名子会话；complete 明确完成；exit 仅在用户明确要求时退出。不能自行进入计划模式。",
 		promptSnippet: "查询或流转用户 /plan 启动的工作流",
-		promptGuidelines: ["只有用户 /plan 可以进入计划模式。计划中提交完整计划用 plan submit，并将 submit 单独放在工具批次中；选择补充或取消后等待用户从主输入框继续，不自动重试。只有出现多个工作目录/worktree、多个长耗时且可并行任务或用户明确要求时才填写 agents，最多 4 个；主会话必须保留自己的任务，默认不派发子会话。只有用户明确要求退出时调用 plan exit；实施完毕用 plan complete 附验证摘要。压缩或恢复后不确定阶段时调用 plan status。"],
+		promptGuidelines: ["只有用户 /plan 可以进入计划模式。计划中提交完整计划用 plan submit，并将 submit 单独放在工具批次中；选择补充或取消后等待用户从主输入框继续，不自动重试。只有出现多个长耗时且可并行任务、多个工作目录/worktree 或用户明确要求时才填写 agents，最多 4 个；cwd 可省略以共用主会话目录，此时须在 task 中明确划分文件或模块边界，确实会改同一批文件时才用独立 cwd/worktree；主会话必须保留自己的任务，默认不派发子会话。只有用户明确要求退出时调用 plan exit；实施完毕用 plan complete 附验证摘要。压缩或恢复后不确定阶段时调用 plan status。"],
 		exposure: "model-only",
 		executionMode: "sequential",
 		parameters: PLAN_PARAMETERS,

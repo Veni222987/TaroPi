@@ -269,7 +269,7 @@ export class PlanWorkflow {
 		const assignments = validateAgentAssignments(agents, ctx.cwd);
 		this.state.agents = assignments.length ? assignments : undefined;
 		this.state.agentsDispatched = assignments.length ? false : undefined;
-		this.persistPlanText(ctx, withAgentSection(text, assignments));
+		this.persistPlanText(ctx, withAgentSection(text, assignments, ctx.cwd));
 		const generation = this.generation;
 		const decisionOptions: PlanDecisionOptions = {
 			file: this.state.planFile,
@@ -401,9 +401,9 @@ export class PlanWorkflow {
 			return;
 		}
 		const base = stripAgentSection(edited);
-		const canonical = withAgentSection(base, this.state.agents ?? []);
+		const canonical = withAgentSection(base, this.state.agents ?? [], ctx.cwd);
 		if (this.state.agents?.length) {
-			const expected = renderAgentSection(this.state.agents).trim();
+			const expected = renderAgentSection(this.state.agents, ctx.cwd).trim();
 			if (edited.includes("### 子会话分工") && !edited.includes(expected)) {
 				ctx.ui.notify("子会话分工由提交的 agents 参数决定，编辑器中的分工改动已忽略", "warning");
 			}

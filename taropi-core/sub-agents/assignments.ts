@@ -3,17 +3,16 @@ import type { AgentAssignment } from "../plan/types.ts";
 
 export const MAX_AGENTS = 4;
 export const AGENT_SECTION_TITLE = "### 子会话分工";
-const READ_ONLY_TASK = /(只读|仅读取|仅查看|不修改|不得修改|不要修改|read[- ]?only|readonly)/i;
 const INVALID_BRANCH = /[\s\x00-\x1f\x7f]/;
 
-// validateAgentAssignments 校验并规范化提交的分工；路径以主会话工作目录为基准解析。
+// validateAgentAssignments 校验并规范化提交的分工；路径以主会话工作目录为基准解析，缺省即主会话目录。
 export function validateAgentAssignments(raw: unknown, mainCwd: string): AgentAssignment[] {
 	if (raw === undefined || raw === null) return [];
 	if (!Array.isArray(raw)) throw new Error("agents 必须是数组");
 	if (raw.length > MAX_AGENTS) throw new Error(`子会话最多 ${MAX_AGENTS} 个`);
 	const main = path.resolve(mainCwd);
 	const names = new Set<string>();
-	const directories = new Set<string>();
+	const branches = new Map<string, string>();
 	const assignments: AgentAssignment[] = [];
 	for (const [index, value] of raw.entries()) {
 		const label = `第 ${index + 1} 个子会话`;
@@ -26,12 +25,7 @@ export function validateAgentAssignments(raw: unknown, mainCwd: string): AgentAs
 		const task = typeof value.task === "string" ? value.task.trim() : "";
 		if (!task) throw new Error(`子会话「${name}」缺少任务`);
 		const rawCwd = typeof value.cwd === "string" ? value.cwd.trim() : "";
-		if (!rawCwd) throw new Error(`子会话「${name}」缺少工作目录`);
-		const cwd = path.resolve(main, rawCwd);
-		if (directories.has(cwd)) throw new Error(`子会话工作目录重复：${cwd}`);
-		if (cwd === main && !READ_ONLY_TASK.test(task)) {
-			throw new Error(`子会话「${name}」不能使用主会话目录；请改用独立 worktree，或明确写为只读任务`);
-		}
+		const cwd = rawCwd ? path.resolve(main, rawCwd) : main;
 		let branch: string | undefined;
 		if (value.branch !== undefined && value.branch !== null) {
 			if (typeof value.branch !== "string") throw new Error(`子会话「${name}」的 branch 必须是字符串`);
@@ -41,9 +35,14 @@ export function validateAgentAssignments(raw: unknown, mainCwd: string): AgentAs
 				branch = trimmed;
 			}
 		}
+		if (branch !== undefined) {
+			if (cwd === main) throw new Error(`子会话「${name}」使用主会话目录时不能填写 branch；请指定独立 cwd 或不填 branch`);
+			const existing = branches.get(cwd);
+			if (existing !== undefined && existing !== branch) throw new Error(`同一工作目录的子会话 branch 必须一致：${cwd}`);
+			branches.set(cwd, branch);
+		}
 		names.add(name);
-		directories.add(cwd);
-		assignments.push({ name, cwd, task, ...(branch ? { branch } : {}) });
+		assignments.push({ name, cwd, task, ...(branch !== undefined ? { branch } : {}) });
 	}
 	return assignments;
 }
@@ -59,11 +58,13 @@ export function parseStoredAgents(raw: unknown): AgentAssignment[] | undefined {
 	}
 }
 
-// renderAgentSection 把分工渲染为计划末尾的可读小节。
-export function renderAgentSection(agents: readonly AgentAssignment[]): string {
+// renderAgentSection 把分工渲染为计划末尾的可读小节；与主会话同目录时不重复写目录。
+export function renderAgentSection(agents: readonly AgentAssignment[], mainCwd?: string): string {
 	if (agents.length === 0) return "";
+	const main = mainCwd === undefined ? undefined : path.resolve(mainCwd);
 	const lines = agents.map((agent) => {
 		const branch = agent.branch ? `，分支 \`${agent.branch}\`` : "";
+		if (main !== undefined && agent.cwd === main && !agent.branch) return `- **${agent.name}**：${agent.task}`;
 		return `- **${agent.name}**（\`${agent.cwd}\`${branch}）：${agent.task}`;
 	});
 	return [AGENT_SECTION_TITLE, "", ...lines].join("\n");
@@ -82,14 +83,10 @@ export function stripAgentSection(text: string): string {
 }
 
 // withAgentSection 以提交的 agents 为准重写末尾分工小节。
-export function withAgentSection(text: string, agents: readonly AgentAssignment[]): string {
+export function withAgentSection(text: string, agents: readonly AgentAssignment[], mainCwd?: string): string {
 	const base = stripAgentSection(text);
-	const section = renderAgentSection(agents);
+	const section = renderAgentSection(agents, mainCwd);
 	return section ? `${base}${base ? "\n\n" : ""}${section}` : base;
-}
-
-export function isReadOnlyTask(task: string): boolean {
-	return READ_ONLY_TASK.test(task);
 }
 
 // agentCoordinationText 生成实施阶段主会话协调规则，只列出本次派发的子会话。
@@ -98,7 +95,7 @@ export function agentCoordinationText(agents: readonly AgentAssignment[] | undef
 	const lines = [
 		`子会话分工（${dispatched ? "已派发" : "尚未派发"}，压缩完成后按计划参数派发）：`,
 		...agents.map((agent) => `- 「${agent.name}」${agent.cwd}${agent.branch ? `（分支 ${agent.branch}）` : ""}：${agent.task}`),
-		"主会话也承担自己的任务；不要修改子会话的工作目录，子会话不能再派生子会话。等待全部子会话结果到齐后核对，再调用 plan complete。",
+		"主会话也承担自己的任务；不要改动子会话负责的范围，子会话不能再派生子会话。等待全部子会话结果到齐后核对，再调用 plan complete。",
 	];
 	return lines.join("\n");
 }

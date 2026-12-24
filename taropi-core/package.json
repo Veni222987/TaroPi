@@ -1,6 +1,6 @@
 {
   "name": "taropi-core",
-  "version": "0.1.58",
+  "version": "0.1.59",
   "description": "TaroPi 基础扩展: 计划后子会话、主动提问、web_access等。",
   "keywords": [
     "pi-package"
