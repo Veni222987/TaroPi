@@ -78,7 +78,7 @@ export class OfflineCompactSync {
 
   // recordBusy 在新一轮对话开始时清掉上一轮的闲置倒计时。
   recordBusy(ctx: OfflineSyncHost): Promise<void> {
-    return this.update(ctx, (entry) => entry.rules.some((rule) => rule.type === "idle" && rule.nextAt !== null)
+    return this.update(ctx, (entry) => entry.failure || entry.rules.some((rule) => rule.type === "idle" && rule.nextAt !== null)
       ? { ...entry, updatedAt: this.now(), rules: disarmIdleRules(entry.rules) }
       : undefined);
   }
@@ -156,7 +156,7 @@ export class OfflineCompactSync {
       const entry = await readRegistryEntry(target.sessionId);
       if (!entry || !hasEnabledRules(entry.rules)) return;
       const next = change(entry, target);
-      if (next) await writeRegistryEntry(next);
+      if (next) await writeRegistryEntry({ ...next, failure: undefined });
     }, undefined);
   }
 

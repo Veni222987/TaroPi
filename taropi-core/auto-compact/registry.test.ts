@@ -11,9 +11,11 @@ import {
   getRegistryDirectory,
   hasEnabledRules,
   listRegistryEntries,
+  nextAttemptAt,
   nextDueAt,
   pruneRegistryEntries,
   readRegistryEntry,
+  recordRegistryFailure,
   removeRegistryEntry,
   resumeRegistryRules,
   writeRegistryEntry,
@@ -113,6 +115,36 @@ describe("下一次压缩时间", () => {
     expect(nextDueAt(entry(rules))).toBe(now + 30 * 60_000);
     expect(nextDueAt(entry(buildRegistryRules([disabled], now)))).toBeUndefined();
     expect(nextDueAt(entry(buildRegistryRules([idle], now)))).toBeUndefined();
+  });
+
+  it("离线失败按整分钟退避，最长 60 分钟", () => {
+    const record = entry([{ ...idle, nextAt: now - 1 }]);
+    for (const [index, delay] of [1, 2, 4, 8, 16, 32, 60, 60].entries()) {
+      record.failure = recordRegistryFailure(record, "超时", now + 23_456);
+      const retryAt = now + delay * 60_000;
+      expect(record.failure).toEqual({ count: index + 1, lastAt: now + 23_456, retryAt, reason: "超时" });
+      expect(nextAttemptAt(record)).toBe(retryAt);
+    }
+    expect(nextAttemptAt({ ...record, rules: [{ ...every, nextAt: now + 90 * 60_000 }] })).toBe(now + 90 * 60_000);
+    expect(nextAttemptAt({ ...record, rules: [{ ...idle, nextAt: null }] })).toBeUndefined();
+  });
+
+  it("失败原因优先保留报错行，并限制长度", () => {
+    const record = entry([]);
+    expect(recordRegistryFailure(record, " /cli.js:2\n\n  SyntaxError: Unexpected token {\n  Error: second", now).reason)
+      .toBe("SyntaxError: Unexpected token {");
+    expect(recordRegistryFailure(record, "\n超时\n更多细节", now).reason).toBe("超时");
+    expect(recordRegistryFailure(record, undefined, now).reason).toBe("未知错误");
+    expect(recordRegistryFailure(record, "鹅".repeat(201), now).reason).toBe("鹅".repeat(200));
+  });
+
+  it("失败记录可读回，损坏的失败字段不影响规则", async () => {
+    const record = entry([{ ...idle, nextAt: now - 1 }]);
+    record.failure = recordRegistryFailure(record, "SyntaxError: boom", now);
+    await writeRegistryEntry(record);
+    expect(await readRegistryEntry(record.sessionId)).toEqual(record);
+    await writeRegistryEntry({ ...record, failure: { ...record.failure, retryAt: now - 1 } });
+    expect(await readRegistryEntry(record.sessionId)).toEqual({ ...record, failure: undefined });
   });
 
   it("恢复时保留未到期计划，已过期的重新计算", () => {

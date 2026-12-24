@@ -58,22 +58,27 @@ describe("离线压缩状态", () => {
     expect(formatOfflineStatus({ cronInstalled: false, entries: [] }, now)).toContain("未安装");
   });
 
-  it("只列未到期会话，显示会话名与时间", () => {
+  it("优先显示失败原因和重试时间，也列出已到期和未到期的会话", () => {
+    const failure = { count: 3, lastAt: now - 1_000, retryAt: now + 60_000, reason: "SyntaxError: boom" };
     const text = formatOfflineStatus({
       cronInstalled: true,
       entries: [
         entry("abcdef123456", now + 3_600_000, { name: "PC互动表态兼容" }),
-        entry("zzz", now - 1, { name: "已跑完的会话" }),
-        entry("pending", null, { name: "没有策略" }),
-        entry("later", now + 7_200_000),
+        entry("due", now, { name: "到期会话" }),
+        entry("idle", null, { name: "闲置未计时", failure }),
+        entry("failed", now - 1, { name: "失败会话", failure }),
+        entry("later", now + 7_200_000, { failure }),
+        entry("retry", now - 1, { name: "重试会话", failure: { ...failure, retryAt: now } }),
       ],
     }, now);
-    expect(text.split("\n")[0]).toBe("离线压缩扫描任务已安装；共 2 个会话");
-    expect(text).toContain("PC互动表态兼容 · 下次 16:00");
-    expect(text).toContain("a · 下次 17:00");
-    expect(text).not.toContain("已跑完的会话");
-    expect(text).not.toContain("没有策略");
-    expect(text).not.toContain("已到期");
+    expect(text.split("\n")).toEqual([
+      "离线压缩扫描任务已安装；共 5 个会话",
+      "失败会话 · 失败 3 次 · 下次重试 15:01 · SyntaxError: boom",
+      "a · 失败 3 次 · 下次重试 17:00 · SyntaxError: boom",
+      "重试会话 · 失败 3 次 · 可重试，等待压缩 · SyntaxError: boom",
+      "PC互动表态兼容 · 下次 16:00",
+      "到期会话 · 已到期，等待压缩",
+    ]);
   });
 
   it("会话名缺失时回退目录名，超长截断到 20 字", () => {

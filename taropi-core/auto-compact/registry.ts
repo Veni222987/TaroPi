@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { nextCronTime } from "./cron.ts";
 import { normalizeRule, unitToMs, type AutoCompactRule } from "./types.ts";
 
@@ -10,10 +11,20 @@ export const REGISTRY_VERSION = 1;
 
 const ENTRY_SUFFIX = ".json";
 const SESSION_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
+const MINUTE_MS = 60_000;
+const MAX_RETRY_MINUTES = 60;
+const MAX_FAILURE_REASON_LENGTH = 200;
 
 export interface RegistryRule extends AutoCompactRule {
   /** 下一次压缩时间（毫秒）；闲置策略未武装时为 null。 */
   nextAt: number | null;
+}
+
+export interface RegistryFailure {
+  count: number;
+  lastAt: number;
+  retryAt: number;
+  reason: string;
 }
 
 export interface RegistryEntry {
@@ -27,6 +38,7 @@ export interface RegistryEntry {
   /** 最后一次会话活动时间，仅作诊断信息。 */
   lastActiveAt?: number;
   rules: RegistryRule[];
+  failure?: RegistryFailure;
 }
 
 // getAgentConfigDirectory 返回 Pi 的用户配置目录，支持 PI_CODING_AGENT_DIR 覆盖。
@@ -82,6 +94,20 @@ export function nextDueAt(entry: RegistryEntry): number | undefined {
     if (earliest === undefined || rule.nextAt < earliest) earliest = rule.nextAt;
   }
   return earliest;
+}
+
+// nextAttemptAt 取规则到期时间和失败退避结束时间中较晚的一个。
+export function nextAttemptAt(entry: RegistryEntry): number | undefined {
+  const dueAt = nextDueAt(entry);
+  return dueAt === undefined || !entry.failure ? dueAt : Math.max(dueAt, entry.failure.retryAt);
+}
+
+// recordRegistryFailure 生成本次离线失败记录，按整分钟对齐指数退避。
+export function recordRegistryFailure(entry: RegistryEntry, message: string | undefined, now: number): RegistryFailure {
+  const count = Math.min((entry.failure?.count ?? 0) + 1, Number.MAX_SAFE_INTEGER);
+  const delay = Math.min(2 ** (count - 1), MAX_RETRY_MINUTES) * MINUTE_MS;
+  const retryAt = Math.floor(now / MINUTE_MS) * MINUTE_MS + delay;
+  return { count, lastAt: now, retryAt, reason: summarizeFailure(message) };
 }
 
 // hasEnabledRules 判断注册表条目里是否还有启用的策略。
@@ -200,5 +226,23 @@ function parseRegistryEntry(value: unknown): RegistryEntry | undefined {
   if (typeof raw.name === "string" && raw.name) entry.name = raw.name;
   if (typeof raw.sessionFile === "string" && raw.sessionFile) entry.sessionFile = raw.sessionFile;
   if (typeof raw.lastActiveAt === "number" && Number.isFinite(raw.lastActiveAt)) entry.lastActiveAt = raw.lastActiveAt;
+  const failure = parseRegistryFailure(raw.failure);
+  if (failure) entry.failure = failure;
   return entry;
+}
+
+function parseRegistryFailure(value: unknown): RegistryFailure | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const { count, lastAt, retryAt, reason } = value as Record<string, unknown>;
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 1) return undefined;
+  if (typeof lastAt !== "number" || !Number.isFinite(lastAt)) return undefined;
+  if (typeof retryAt !== "number" || !Number.isFinite(retryAt) || retryAt <= lastAt) return undefined;
+  if (typeof reason !== "string" || !reason.trim()) return undefined;
+  return { count, lastAt, retryAt, reason: summarizeFailure(reason) };
+}
+
+function summarizeFailure(message: string | undefined): string {
+  const lines = stripVTControlCharacters(message ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const reason = lines.find((line) => /Error/i.test(line)) ?? lines[0] ?? "未知错误";
+  return [...reason].slice(0, MAX_FAILURE_REASON_LENGTH).join("");
 }

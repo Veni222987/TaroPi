@@ -4,9 +4,10 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getScannerLogPath } from "./crontab.ts";
 import { claimSessionForScanner, isOfflineCompacting } from "./ownership.ts";
 import { buildRegistryRules, getRegistryDirectory, readRegistryEntry, writeRegistryEntry, type RegistryEntry } from "./registry.ts";
-import { acquireScannerLock, compactSessionOffline, planDueEntries, runScannerOnce } from "./scanner.ts";
+import { acquireScannerLock, compactSessionOffline, planDueEntries, rotateScannerLog, runScannerOnce } from "./scanner.ts";
 import type { AutoCompactRule } from "./types.ts";
 
 vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
@@ -23,6 +24,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
   vi.mocked(spawn).mockReset();
   await rm(agentDir, { recursive: true, force: true });
 });
@@ -70,6 +72,20 @@ describe("离线扫描挑选", () => {
 });
 
 describe("拉起离线压缩", () => {
+  it("cron 的 PATH 找不到 node 时，RPC 子进程仍能用扫描器的 Node 启动", async () => {
+    const actual = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+    vi.mocked(spawn).mockImplementation(actual.spawn);
+    vi.stubEnv("PATH", agentDir);
+    const piBinary = join(agentDir, "fake-pi");
+    await writeFile(piBinary, `#!/usr/bin/env node
+process.stdin.once("data", (data) => {
+  const { type } = JSON.parse(data.toString());
+  console.log(JSON.stringify({ type: "response", command: type, success: process.execPath === ${JSON.stringify(process.execPath)} }));
+});
+`, { mode: 0o700 });
+    await expect(compactSessionOffline({ sessionId: "sess-1", cwd: agentDir, dueAt: now }, { piBinary, timeoutMs: 2_000 }))
+      .resolves.toEqual({ sessionId: "sess-1", status: "compacted" });
+  });
   it("以会话目录拉起 rpc 并要求压缩", async () => {
     const child = fakeChild();
     vi.mocked(spawn).mockReturnValue(child as never);
@@ -163,6 +179,46 @@ describe("扫描一轮", () => {
     expect(third).toEqual([]);
   });
 
+  it.each([
+    { status: "compacted", message: undefined },
+    { status: "failed", message: "Nothing to compact (session too small)" },
+    { status: "failed", message: "Already compacted" },
+  ] as const)("超时进入退避，收到 $status / $message 后清零", async (result) => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 7_000);
+    const idle: AutoCompactRule = { id: "i", enabled: true, type: "idle", value: 1, unit: "h" };
+    const nextAt = now - 1;
+    await writeRegistryEntry({ ...entry("due", -1), rules: [{ ...idle, nextAt }, { ...every, nextAt }] });
+    const spawnCompact = vi.fn(async () => ({ sessionId: "due", status: "timeout" as const, message: "超时" }));
+    const deps = { activeSessionIds: new Set<string>(), spawnCompact };
+    expect(await runScannerOnce(deps)).toHaveLength(1);
+    const retryAt = now + 60_000;
+    expect(await readRegistryEntry("due")).toMatchObject({
+      rules: [{ ...idle, nextAt }, { ...every, nextAt: now + 7_000 + 30 * 60_000 }],
+      failure: { count: 1, lastAt: now + 7_000, retryAt, reason: "超时" },
+    });
+    clock.mockReturnValue(retryAt - 1);
+    expect(await runScannerOnce(deps)).toEqual([]);
+    expect(spawnCompact).toHaveBeenCalledOnce();
+
+    clock.mockReturnValue(retryAt);
+    expect(await runScannerOnce({ ...deps, spawnCompact: async () => ({ sessionId: "due", ...result }) })).toHaveLength(1);
+    const updated = await readRegistryEntry("due");
+    expect(updated?.rules.map((rule) => rule.nextAt)).toEqual([null, retryAt + 30 * 60_000]);
+    expect(updated?.failure).toBeUndefined();
+  });
+
+  it("RPC 运行时其他进程更新的注册表不会被失败结果覆盖", async () => {
+    const previous = entry("due", -1_000);
+    await writeRegistryEntry(previous);
+    const updated = { ...previous, updatedAt: now + 1 };
+    const spawnCompact = vi.fn(async () => {
+      await writeRegistryEntry(updated);
+      return { sessionId: "due", status: "failed" as const, message: "boom" };
+    });
+    await runScannerOnce({ now, activeSessionIds: new Set(), spawnCompact });
+    expect(await readRegistryEntry("due")).toEqual(updated);
+  });
+
   it("离线队列逐个重查归属，已经重开的会话不再拉起 RPC", async () => {
     await writeRegistryEntry(entry("first", -2_000));
     await writeRegistryEntry(entry("reopened", -1_000));
@@ -198,6 +254,30 @@ describe("扫描一轮", () => {
     expect(results).toEqual([]);
     const files = await readFile(join(getRegistryDirectory(), "sessions", "gone.json"), "utf8").catch(() => undefined);
     expect(files).toBeUndefined();
+  });
+});
+
+describe("扫描日志", () => {
+  it("仅在超限时轮转，且覆盖上一份旧日志", async () => {
+    const log = getScannerLogPath();
+    await mkdir(getRegistryDirectory(), { recursive: true });
+    await writeFile(log, "current");
+    await writeFile(`${log}.1`, "previous");
+    await rotateScannerLog(7);
+    expect(await readFile(log, "utf8")).toBe("current");
+    expect(await readFile(`${log}.1`, "utf8")).toBe("previous");
+    await rotateScannerLog(6);
+    await expect(readFile(log, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(`${log}.1`, "utf8")).toBe("current");
+    await expect(rotateScannerLog(6)).resolves.toBeUndefined();
+  });
+
+  it("轮转失败时保留当前日志并继续", async () => {
+    const log = getScannerLogPath();
+    await mkdir(`${log}.1`, { recursive: true });
+    await writeFile(log, "current");
+    await expect(rotateScannerLog(6)).resolves.toBeUndefined();
+    expect(await readFile(log, "utf8")).toBe("current");
   });
 });
 

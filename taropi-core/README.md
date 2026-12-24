@@ -108,9 +108,11 @@ You are an expert coding assistant operating inside pi, a coding agent harness. 
 | 扫描锁 | `~/.pi/agent/taropi/auto-compact/scanner.lock` |
 | 扫描日志 | `~/.pi/agent/taropi/auto-compact/scanner.log` |
 
-扫描器（`auto-compact/scanner.ts`）纯规则判断，不调用大模型：清理失效条目 → 挑出到期且没有活动心跳的会话 → 以会话目录拉起 `pi --session <id> --mode rpc`，发送 `{"type":"compact"}`。心跳只用于判断归属：会话在线由 Pi 处理，关闭后由 cron 接手。扫描器先占用会话，再确认它仍离线且到期，等 RPC 退出后释放；如果离线压缩已接手，重开会提示稍后重试，避免继续使用压缩前读入的历史。`/auto-compact-cron status` 查看任务与会话列表，`/auto-compact-cron remove` 移除任务（不自动卸载）。
+扫描器（`auto-compact/scanner.ts`）纯规则判断，不调用大模型：清理失效条目 → 挑出到期且没有活动心跳的会话 → 以会话目录拉起 `pi --session <id> --mode rpc`，发送 `{"type":"compact"}`。RPC 子进程优先使用扫描器的 Node，避免在 cron 的精简 `PATH` 下落到过旧的系统版本。心跳只用于判断归属：会话在线由 Pi 处理，关闭后由 cron 接手。扫描器先占用会话，再确认它仍离线且到期，等 RPC 退出后释放；如果离线压缩已接手，重开会提示稍后重试，避免继续使用压缩前读入的历史。
 
-升级后已打开的旧 Pi 窗口需要重开或 `/reload` 才会写入新位置的心跳。用 `--no-extensions` 打开的会话没有心跳，极端情况下可能与扫描器并发压缩同一个会话；`every` 离线触发按“当前时间 + 间隔”推进，不补错过的历史次数；扫描日志不轮转。
+离线压缩失败或超时后，从失败所在整分钟起按 1、2、4…分钟退避，最多 60 分钟；实际重试取规则到期时间与退避结束时间中较晚的一个。压缩完成、无内容可压、重开会话、新对话或保存策略时清除失败记录。`/auto-compact-cron status` 显示到期状态、连续失败次数、最近原因与重试时间；`/auto-compact-cron remove` 移除任务（不自动卸载）。扫描日志在每轮开始时检查，超过 5 MiB 则轮转，保留一份 `scanner.log.1`。
+
+升级后已打开的旧 Pi 窗口需要重开或 `/reload` 才会写入新位置的心跳。用 `--no-extensions` 打开的会话没有心跳，极端情况下可能与扫描器并发压缩同一个会话；`every` 离线触发按“当前时间 + 间隔”推进，不补错过的历史次数。
 
 ### 权限管控（可选）
 

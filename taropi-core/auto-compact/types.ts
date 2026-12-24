@@ -1,4 +1,5 @@
 // 自动压缩策略的数据结构、校验与展示文本。
+import { delimiter, dirname } from "node:path";
 
 export const AUTO_COMPACT_ENTRY = "taropi:auto-compact";
 
@@ -9,9 +10,11 @@ export function isOfflineCompactRunner(mode: string): boolean {
   return mode === "rpc" && process.env[OFFLINE_RUNNER_ENV] === "1";
 }
 
-// offlineCompactEnvironment 标记专用于一轮离线压缩的 RPC 子进程。
+// offlineCompactEnvironment 让离线 RPC 子进程优先使用扫描器的 Node，并标记离线身份。
 export function offlineCompactEnvironment(): NodeJS.ProcessEnv {
-  return { ...process.env, [OFFLINE_RUNNER_ENV]: "1" };
+  const nodeDir = dirname(process.execPath);
+  const path = process.env.PATH;
+  return { ...process.env, PATH: path ? `${nodeDir}${delimiter}${path}` : nodeDir, [OFFLINE_RUNNER_ENV]: "1" };
 }
 
 export type AutoCompactType = "every" | "idle" | "cron";

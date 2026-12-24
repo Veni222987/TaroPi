@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionLiveness } from "./liveness.ts";
 import { OfflineCompactSync, type OfflineSyncHost } from "./offline.ts";
-import { listRegistryEntries, readRegistryEntry, writeRegistryEntry } from "./registry.ts";
+import { listRegistryEntries, readRegistryEntry, recordRegistryFailure, writeRegistryEntry } from "./registry.ts";
 import type { AutoCompactRule } from "./types.ts";
 
 const now = new Date(2026, 10, 5, 12, 0, 0).getTime();
@@ -117,6 +117,21 @@ describe("离线同步", () => {
     await instance.recordBusy(host());
     expect((await readRegistryEntry("sess-1"))?.rules.map((rule) => rule.nextAt)).toEqual([now + 30 * 60_000, null]);
     expect((await readRegistryEntry("sess-1"))?.lastActiveAt).toBe(now - 10_000);
+  });
+
+  it.each(["start", "save", "recordBusy", "recordActivity", "recordCompacted"] as const)("%s 清除离线失败记录", async (action) => {
+    const { instance } = sync();
+    const ctx = host();
+    const nextAt = now - 1;
+    const rule = action === "recordBusy" ? every : idle;
+    const previous = { version: 1 as const, sessionId: "sess-1", cwd: "/work/a", updatedAt: now - 1, rules: [{ ...rule, nextAt }] };
+    await writeRegistryEntry({ ...previous, failure: recordRegistryFailure(previous, "网关失败", now) });
+    if (action === "start" || action === "save") await instance[action]([rule], ctx);
+    else await instance[action](ctx);
+    const updated = await readRegistryEntry("sess-1");
+    expect(updated).toBeDefined();
+    expect(updated?.failure).toBeUndefined();
+    if (action === "start" || action === "recordBusy") expect(updated?.rules[0]?.nextAt).toBe(nextAt);
   });
 
   it("没有注册表条目时活动与压缩不报错也不创建", async () => {

@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import { nextDueAt, type RegistryEntry } from "./registry.ts";
+import { nextAttemptAt, type RegistryEntry } from "./registry.ts";
 import { formatRulesStatus, type AutoCompactRule } from "./types.ts";
 
 
@@ -58,16 +58,25 @@ export interface OfflineStatusView {
   entries: readonly RegistryEntry[];
 }
 
-// formatOfflineStatus 生成 /auto-compact-cron 的状态文本，只列未到期的会话。
+// formatOfflineStatus 生成 /auto-compact-cron 的状态文本，优先列出离线压缩失败的会话。
 export function formatOfflineStatus(status: OfflineStatusView, now = Date.now()): string {
   const cron = status.cronInstalled ? "已安装" : "未安装";
-  const pending = status.entries.filter((entry) => {
-    const due = nextDueAt(entry);
-    return due !== undefined && due > now;
-  });
-  if (pending.length === 0) return `离线压缩扫描任务${cron}；没有待压缩会话`;
-  const lines = pending.map((entry) => `${formatSessionLabel(entry)} · 下次 ${formatCompactionTime(nextDueAt(entry) as number, now)}`);
-  return [`离线压缩扫描任务${cron}；共 ${pending.length} 个会话`, ...lines].join("\n");
+  const failed: string[] = [];
+  const pending: string[] = [];
+  for (const entry of status.entries) {
+    const next = nextAttemptAt(entry);
+    if (next === undefined) continue;
+    const label = formatSessionLabel(entry);
+    if (entry.failure) {
+      const retry = next <= now ? "可重试，等待压缩" : `下次重试 ${formatCompactionTime(next, now)}`;
+      failed.push(`${label} · 失败 ${entry.failure.count} 次 · ${retry} · ${entry.failure.reason}`);
+    } else {
+      pending.push(`${label} · ${next <= now ? "已到期，等待压缩" : `下次 ${formatCompactionTime(next, now)}`}`);
+    }
+  }
+  const count = failed.length + pending.length;
+  if (count === 0) return `离线压缩扫描任务${cron}；没有待压缩会话`;
+  return [`离线压缩扫描任务${cron}；共 ${count} 个会话`, ...failed, ...pending].join("\n");
 }
 
 const SESSION_LABEL_LIMIT = 20;

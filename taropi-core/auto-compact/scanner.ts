@@ -2,19 +2,21 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { getScannerLogPath } from "./crontab.ts";
 import { isProcessAlive, readActiveSessionIds } from "./liveness.ts";
 import { claimSessionForScanner } from "./ownership.ts";
 import {
   advanceRegistryRules,
   getRegistryDirectory,
   listRegistryEntries,
-  nextDueAt,
+  nextAttemptAt,
   pruneRegistryEntries,
   readRegistryEntry,
+  recordRegistryFailure,
   removeRegistryEntry,
   writeRegistryEntry,
   type RegistryEntry,
@@ -22,6 +24,8 @@ import {
 import { offlineCompactEnvironment } from "./types.ts";
 
 export const COMPACT_TIMEOUT_MS = 10 * 60 * 1000;
+
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
 
 export interface ScannerCandidate {
   sessionId: string;
@@ -45,7 +49,7 @@ export interface ScannerDeps {
   log?: (message: string) => void;
 }
 
-// planDueEntries 纯规则挑出到期且没有活动进程的会话，按到期时间升序。
+// planDueEntries 纯规则挑出已到期、已结束退避且没有活动进程的会话。
 export function planDueEntries(
   entries: readonly RegistryEntry[],
   now: number,
@@ -54,7 +58,7 @@ export function planDueEntries(
   const candidates: ScannerCandidate[] = [];
   for (const entry of entries) {
     if (activeSessionIds.has(entry.sessionId)) continue;
-    const dueAt = nextDueAt(entry);
+    const dueAt = nextAttemptAt(entry);
     if (dueAt === undefined || dueAt > now) continue;
     const candidate: ScannerCandidate = { sessionId: entry.sessionId, cwd: entry.cwd, dueAt };
     if (entry.sessionFile) candidate.sessionFile = entry.sessionFile;
@@ -174,6 +178,14 @@ export async function runScannerOnce(deps: ScannerDeps = {}): Promise<OfflineCom
   return results;
 }
 
+// rotateScannerLog 超限时保留一份旧日志；cron 已打开的文件描述符仍写入旧文件。
+export async function rotateScannerLog(maxBytes = MAX_LOG_BYTES): Promise<void> {
+  const log = getScannerLogPath();
+  const info = await stat(log).catch(() => undefined);
+  if (!info?.isFile() || info.size <= maxBytes) return;
+  await rename(log, `${log}.1`).catch(() => undefined);
+}
+
 // keepEntry 判断注册表条目是否仍然值得保留。
 function keepEntry(entry: RegistryEntry): boolean {
   if (entry.rules.every((rule) => !rule.enabled)) return false;
@@ -181,19 +193,21 @@ function keepEntry(entry: RegistryEntry): boolean {
   return existsSync(entry.sessionFile);
 }
 
-// advanceEntry 把启用规则推进到下一周期，避免同一会话每分钟重复拉起。
+// advanceEntry 推进周期规则；离线压缩失败时保留 idle 到期时间并记录退避。
 async function advanceEntry(previous: RegistryEntry, now: number, result: OfflineCompactResult): Promise<void> {
   const entry = await readRegistryEntry(previous.sessionId);
   // RPC 执行期间若已有在线进程更新状态，不覆盖它的倒计时。
   if (!entry || JSON.stringify(entry) !== JSON.stringify(previous)) return;
-  const idleConsumed = result.status === "compacted" || /Already compacted|Nothing to compact/i.test(result.message ?? "");
+  const consumed = result.status === "compacted"
+    || (result.status === "failed" && /Already compacted|Nothing to compact/i.test(result.message ?? ""));
   const advanced = advanceRegistryRules(entry.rules, now);
-  const rules = advanced.map((rule, index) => rule.type === "idle" && !idleConsumed ? entry.rules[index]! : rule);
+  const rules = advanced.map((rule, index) => rule.type === "idle" && !consumed ? entry.rules[index]! : rule);
   if (rules.every((rule) => rule.nextAt === null)) {
     await removeRegistryEntry(entry.sessionId);
     return;
   }
-  await writeRegistryEntry({ ...entry, rules, updatedAt: now });
+  const failure = consumed ? undefined : recordRegistryFailure(entry, result.message, now);
+  await writeRegistryEntry({ ...entry, rules, failure, updatedAt: now });
 }
 
 interface ScannerLock {
@@ -265,6 +279,7 @@ async function runScannerMain(): Promise<void> {
     return;
   }
   try {
+    await rotateScannerLog();
     await runScannerOnce({ log: (message) => console.log(message) });
   } finally {
     await release();
