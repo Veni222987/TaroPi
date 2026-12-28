@@ -1,6 +1,6 @@
 {
   "name": "taropi-life",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "生活向的 pi skill，例如每日自动签到",
   "keywords": [
@@ -9,9 +9,6 @@
   "pi": {
     "skills": [
       "./skills"
-    ],
-    "prompts": [
-      "./prompts"
     ]
   }
 }
