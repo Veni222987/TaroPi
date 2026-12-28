@@ -176,9 +176,20 @@ describe("子会话运行管理", () => {
 		expect(client.terminated).toBe(1);
 		expect(sendMessage).toHaveBeenCalledWith(
 			expect.objectContaining({ customType: SUB_AGENT_RESULT_MESSAGE, content: expect.stringContaining("后端完成结果") }),
+			{ triggerTurn: false },
+		);
+		expect(String(sendMessage.mock.calls[0]?.[0].content)).toContain("仍在运行：「前端」");
+		expect(manager.getActiveRuns()).toHaveLength(1);
+
+		const second = clients[1]!.client;
+		second.messages = [{ role: "assistant", content: [{ type: "text", text: "前端完成结果" }] }];
+		second.emitEvent({ type: "agent_settled", aborted: false });
+		await vi.waitFor(() => expect(manager.getRun(runs[1]!.id)?.status).toBe("completed"));
+		expect(sendMessage).toHaveBeenLastCalledWith(
+			expect.objectContaining({ content: expect.stringContaining("全部子会话已结束，若仍在实施阶段，现在开始回归验证。") }),
 			{ deliverAs: "followUp", triggerTurn: true },
 		);
-		expect(manager.getActiveRuns()).toHaveLength(1);
+		expect(sendMessage.mock.calls.filter((call) => call[1]?.triggerTurn === true)).toHaveLength(1);
 	});
 
 	it("某项派发失败只标记该项，其余继续", async () => {
@@ -206,6 +217,47 @@ describe("子会话运行管理", () => {
 		manager.bindContext(ctx);
 		expect(sendMessage).toHaveBeenCalledWith(
 			expect.objectContaining({ content: expect.stringContaining("离线完成") }),
+			{ deliverAs: "followUp", triggerTurn: true },
+		);
+	});
+
+	it("两个子会话离线完成后补发，只有最后一条触发主会话", async () => {
+		manager.unbindContext();
+		const runs = await manager.dispatch({
+			assignments: [assignment("后端", path.join(root, "backend")), assignment("前端", path.join(root, "frontend"))],
+			parentSessionId: "parent-1", parentSessionFile: parentFile, parentCwd: root, planText: "计划",
+		});
+		for (const [index, text] of [[0, "后端离线"], [1, "前端离线"]] as const) {
+			const client = clients[index]!.client;
+			client.messages = [{ role: "assistant", content: [{ type: "text", text }] }];
+			client.emitEvent({ type: "agent_settled", aborted: false });
+			await vi.waitFor(() => expect(manager.getRun(runs[index]!.id)?.status).toBe("completed"));
+		}
+		expect(sendMessage).not.toHaveBeenCalled();
+		manager.bindContext(ctx);
+		expect(sendMessage).toHaveBeenCalledTimes(2);
+		expect(sendMessage.mock.calls[0]?.[1]).toEqual({ triggerTurn: false });
+		expect(String(sendMessage.mock.calls[0]?.[0].content)).toContain("后端离线");
+		expect(sendMessage.mock.calls[1]?.[1]).toEqual({ deliverAs: "followUp", triggerTurn: true });
+		expect(String(sendMessage.mock.calls[1]?.[0].content)).toContain("前端离线");
+		expect(String(sendMessage.mock.calls[1]?.[0].content)).toContain("全部子会话已结束");
+	});
+
+	it("失败或中止作为最后一个结束时也会触发主会话", async () => {
+		const runs = await manager.dispatch({
+			assignments: [assignment("后端", path.join(root, "backend")), assignment("前端", path.join(root, "frontend"))],
+			parentSessionId: "parent-1", parentSessionFile: parentFile, parentCwd: root, planText: "计划",
+		});
+		clients[0]!.client.emitExit({ code: 2, signal: null, stderr: "异常退出" });
+		await vi.waitFor(() => expect(manager.getRun(runs[0]!.id)?.status).toBe("failed"));
+		expect(sendMessage).toHaveBeenLastCalledWith(
+			expect.objectContaining({ content: expect.stringContaining("仍在运行：「前端」") }),
+			{ triggerTurn: false },
+		);
+		clients[1]!.client.emitEvent({ type: "agent_settled", aborted: true });
+		await vi.waitFor(() => expect(manager.getRun(runs[1]!.id)?.status).toBe("interrupted"));
+		expect(sendMessage).toHaveBeenLastCalledWith(
+			expect.objectContaining({ content: expect.stringContaining("全部子会话已结束") }),
 			{ deliverAs: "followUp", triggerTurn: true },
 		);
 	});
@@ -356,6 +408,7 @@ describe("子会话运行管理", () => {
 		const prompt = buildChildInitialPrompt(assignments[0]!, "计划正文", assignments);
 		expect(prompt).toContain("工作目录：/repo/backend");
 		expect(prompt).toContain("其他子会话分工：「前端」实现页面");
+		expect(prompt).toContain("主会话不参与实现；你只验证自己的范围，整体回归由主会话完成。");
 		expect(prompt).toContain("只修改你任务范围内的文件，不回滚、暂存或提交别人的改动，不跑全仓格式化");
 		expect(prompt).toContain("实现接口");
 		expect(extractLastAssistantText([{ role: "assistant", content: [{ type: "text", text: "旧" }] }, { role: "user", content: "问" }, { role: "assistant", content: [{ type: "text", text: "新" }] }])).toBe("新");

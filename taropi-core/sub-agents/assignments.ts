@@ -95,7 +95,11 @@ export function agentCoordinationText(agents: readonly AgentAssignment[] | undef
 	const lines = [
 		`子会话分工（${dispatched ? "已派发" : "尚未派发"}，压缩完成后按计划参数派发）：`,
 		...agents.map((agent) => `- 「${agent.name}」${agent.cwd}${agent.branch ? `（分支 ${agent.branch}）` : ""}：${agent.task}`),
-		"主会话也承担自己的任务；不要改动子会话负责的范围，子会话不能再派生子会话。等待全部子会话结果到齐后核对，再调用 plan complete。",
+		"以下规则在有子会话分工时优先于通用实施规则。",
+		"主会话不承担实现：等待期间不实现、不提前验证、不轮询；用户提问时正常回答。",
+		"全部子会话结束后，核对各结果和实际 diff，运行整体测试、类型检查或构建。",
+		"发现问题，或有失败、中止、派发失败的部分，由主会话修复或补完，重新验证后再调用 plan complete。",
+		"子会话不能再派生子会话。",
 	];
 	return lines.join("\n");
 }

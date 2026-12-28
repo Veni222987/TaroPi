@@ -100,6 +100,7 @@ export function buildChildInitialPrompt(
 		`你是主会话派发的子会话「${assignment.name}」。`,
 		`工作目录：${assignment.cwd}${assignment.branch ? `（分支 ${assignment.branch}）` : ""}`,
 		"本次上下文继承自主会话压缩后的会话；不要再派发子会话，也不要改动其他子会话负责的范围。",
+		"主会话不参与实现；你只验证自己的范围，整体回归由主会话完成。",
 		others.length > 0 ? `其他子会话分工：${others.map((item) => `「${item.name}」${item.task}`).join("；")}` : "",
 		"只修改你任务范围内的文件，不回滚、暂存或提交别人的改动，不跑全仓格式化。",
 		"",
@@ -493,13 +494,22 @@ export class SubAgentManager {
 		}
 	}
 
-	private sendResultNow(parentSessionId: string, content: string, details: Record<string, unknown>): boolean {
+	// sendResultNow 把子会话结果写入主会话；只有没有活跃子会话、也没有更多待发结果时才触发回归。
+	private sendResultNow(parentSessionId: string, content: string, details: Record<string, unknown>, morePending?: boolean): boolean {
 		const ctx = this.ctx;
 		if (!this.pi || !ctx || ctx.sessionManager.getSessionId() !== parentSessionId) return false;
+		const active = this.getActiveRuns(parentSessionId);
+		const pending = morePending ?? this.pendingResults.some((item) => item.parentSessionId === parentSessionId);
+		const trigger = active.length === 0 && !pending;
+		const note = trigger
+			? "全部子会话已结束，若仍在实施阶段，现在开始回归验证。"
+			: active.length > 0
+				? `仍在运行：${active.map((run) => `「${run.name}」`).join("、")}。等待全部结束后再回归验证。`
+				: "还有子会话结果待回传，暂不开始回归验证。";
 		try {
 			const sent = this.pi.sendMessage(
-				{ customType: SUB_AGENT_RESULT_MESSAGE, content, display: true, details },
-				{ deliverAs: "followUp", triggerTurn: true },
+				{ customType: SUB_AGENT_RESULT_MESSAGE, content: `${content}\n\n${note}`, display: true, details },
+				trigger ? { deliverAs: "followUp", triggerTurn: true } : { triggerTurn: false },
 			);
 			void Promise.resolve(sent).catch(() => undefined);
 			return true;
@@ -514,7 +524,8 @@ export class SubAgentManager {
 		for (let index = 0; index < this.pendingResults.length;) {
 			const pending = this.pendingResults[index]!;
 			if (pending.parentSessionId !== parent) { index++; continue; }
-			if (!this.sendResultNow(parent, pending.content, pending.details)) return;
+			const morePending = this.pendingResults.some((item, itemIndex) => itemIndex > index && item.parentSessionId === parent);
+			if (!this.sendResultNow(parent, pending.content, pending.details, morePending)) return;
 			this.pendingResults.splice(index, 1);
 		}
 	}

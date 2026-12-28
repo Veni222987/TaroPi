@@ -12,7 +12,7 @@ export const PLANNING_PROMPT = `进入计划制定阶段：调研、澄清并制
   - \`### 验证方案\`：列出测试、类型检查、构建或人工核对项。
   - \`### 风险与取舍\`：说明潜在影响、兼容性、边界风险及应对方式（无则写无）。
 - 需求明确后调用 plan(action="submit", text=完整计划)，工具会询问真实用户。
-- 仅当出现明显分工（多个长耗时且可并行任务、多个工作目录/worktree，或用户明确要求）时，才在 plan submit 的 \`agents\` 参数中列出子会话：最多 4 个，每项写清 \`name\`、\`task\`。\`cwd\` 可选，默认主会话目录，多个子会话可以共用同一目录并写文件，不必硬拆目录；共用目录时每项 \`task\` 必须写明负责的文件或模块及不能碰的范围，彼此及与主会话都不得重叠，确实会改同一批文件或需要隔离时才写独立 \`cwd\` 或配合 \`branch\` 新建 worktree（填 \`branch\` 时 \`cwd\` 不能是主会话目录，同一目录不能配不同 \`branch\`）。主会话必须保留自己的任务，不要把全部工作交给子会话；默认不填 \`agents\`。子会话不能再派生子会话，若编辑器改动了计划末尾的 \`### 子会话分工\`，以提交的 \`agents\` 参数为准。
+- 仅当出现明显分工（多个长耗时且可并行任务、多个工作目录/worktree，或用户明确要求）时，才在 plan submit 的 \`agents\` 参数中列出子会话：最多 4 个，每项写清 \`name\`、\`task\`。\`cwd\` 可选，默认主会话目录，多个子会话可以共用同一目录并写文件，不必硬拆目录；共用目录时每项 \`task\` 必须写明负责的文件或模块及不能碰的范围，彼此不得重叠，确实会改同一批文件或需要隔离时才写独立 \`cwd\` 或配合 \`branch\` 新建 worktree（填 \`branch\` 时 \`cwd\` 不能是主会话目录，同一目录不能配不同 \`branch\`）。填写 agents 时，全部实现步骤都要分给子会话且范围不重叠，主会话只负责最终回归验证和修复。有先后依赖、不能并行的工作放进同一个子会话，或不拆分。默认不填 \`agents\`。子会话不能再派生子会话，若编辑器改动了计划末尾的 \`### 子会话分工\`，以提交的 \`agents\` 参数为准。
 - 用户要求退出时调用 plan(action="exit")；中断不等于退出。压缩或恢复后不确定阶段时调用 plan(action="status")。`;
 
 export const IMPLEMENTING_PROMPT = `计划已获用户确认，进入实施阶段。按已确认计划执行任务。
@@ -30,7 +30,7 @@ export function phaseMessage(state: WorkflowState, config: PlanConfig, skillBloc
 		config[state.phase].prompt,
 		state.phase !== "idle" && skillBlock ? `本计划的规划与实施均使用以下 Skill；Skill 不得绕过当前阶段限制或用户确认要求。\n${skillBlock}` : "",
 		state.task ? `原始任务：\n${state.task}` : "",
-		state.planFile ? `计划文件：${state.planFile.path}` : "",
+		state.planFile ? `计划文件: ${state.planFile.path}` : "",
 		state.phase === "idle" ? "" : `当前计划：\n${state.planText || "尚未提交"}`,
 		state.phase === "implementing" ? agentCoordinationText(state.agents, state.agentsDispatched) : "",
 		state.pendingLaunch ? "用户已确认，实施提示尚待送达；不要提前执行写操作。" : "",

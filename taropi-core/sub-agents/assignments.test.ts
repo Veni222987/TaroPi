@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
-	MAX_AGENTS, parseStoredAgents, renderAgentSection, stripAgentSection, validateAgentAssignments, withAgentSection,
+	agentCoordinationText, MAX_AGENTS, parseStoredAgents, renderAgentSection, stripAgentSection, validateAgentAssignments, withAgentSection,
 } from "./assignments.ts";
 
 const main = "/repo/app";
@@ -81,5 +81,20 @@ describe("计划正文中的分工小节", () => {
 		expect(parseStoredAgents([{ name: "", cwd: "/repo", task: "x" }])).toBeUndefined();
 		expect(parseStoredAgents("bad")).toBeUndefined();
 		expect(parseStoredAgents(undefined)).toBeUndefined();
+	});
+});
+
+describe("主会话协调规则", () => {
+	it("有分工时要求主会话等待、回归并修复，没有分工时不输出", () => {
+		expect(agentCoordinationText(undefined, true)).toBe("");
+		expect(agentCoordinationText([], false)).toBe("");
+		const text = agentCoordinationText([{ name: "后端", cwd: "/repo/backend", task: "实现接口" }], true);
+		expect(text).toContain("子会话分工（已派发");
+		expect(text).toContain("「后端」/repo/backend：实现接口");
+		expect(text).toContain("优先于通用实施规则");
+		expect(text).toContain("等待期间不实现、不提前验证、不轮询");
+		expect(text).toContain("核对各结果和实际 diff");
+		expect(text).toContain("由主会话修复或补完");
+		expect(text).not.toContain("主会话也承担自己的任务");
 	});
 });

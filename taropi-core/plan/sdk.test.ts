@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as configModule from "./config.ts";
 import { findActivePlan } from "./file.ts";
 import registerPlan from "./index.ts";
+import type { PlanSubAgentCoordinator } from "./workflow.ts";
 
 vi.mock("../model-alias/store.ts", () => ({ resolveModelAlias: () => undefined }));
 const directories: string[] = [];
@@ -21,6 +22,7 @@ interface FixtureOptions {
 	failPrePlanCompaction?: boolean;
 	prePlanSummary?: string;
 	withSkill?: boolean;
+	coordinator?: PlanSubAgentCoordinator;
 }
 
 async function fixture(cancelCompaction = false, pauseTitle = false, fixtureOptions: FixtureOptions = {}) {
@@ -97,6 +99,7 @@ async function fixture(cancelCompaction = false, pauseTitle = false, fixtureOpti
 			let call: ToolCall | undefined;
 			if (phaseOf(userText) === "planning") call = { type: "toolCall", id: `blocked-${step}`, name: "write", arguments: { path: "implementation.txt", content: "不应写入" } };
 			else if (userText === "提交计划" || userText === "重新提交" || userText === "批量提交") call = { type: "toolCall", id: `submit-${step}`, name: "plan", arguments: { action: "submit", text: PLAN } };
+			else if (userText === "提交分工") call = { type: "toolCall", id: `submit-${step}`, name: "plan", arguments: { action: "submit", text: PLAN, agents: [{ name: "后端", task: "实现接口" }, { name: "前端", task: "实现页面" }] } };
 			else if (phase === "implementing" && (phaseOf(userText) === "implementing" || userText === "继续实施")) call = { type: "toolCall", id: `write-${step}`, name: "write", arguments: { path: "implementation.txt", content: "已实施" } };
 			else if (last?.role === "toolResult" && last.toolName === "write" && !last.isError) call = { type: "toolCall", id: `complete-${step}`, name: "plan", arguments: { action: "complete", text: "实现完成，校验通过，无遗留风险" } };
 			else if (userText === "退出 plan") call = { type: "toolCall", id: `exit-${step}`, name: "plan", arguments: { action: "exit" } };
@@ -161,7 +164,7 @@ async function fixture(cancelCompaction = false, pauseTitle = false, fixtureOpti
 	};
 	async function open(selectedModel = model, restoreQueues = false): Promise<AgentSession> {
 		const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noSkills: true,
-			noThemes: true, noPromptTemplates: true, noContextFiles: true, extensionFactories: [registerPlan, compactionExtension],
+			noThemes: true, noPromptTemplates: true, noContextFiles: true, extensionFactories: [fixtureOptions.coordinator ? (pi: ExtensionAPI) => registerPlan(pi, fixtureOptions.coordinator) : registerPlan, compactionExtension],
 			additionalSkillPaths: fixtureOptions.withSkill ? [skillPath] : [] });
 		await resourceLoader.reload();
 		const { session } = await createAgentSession({ cwd, agentDir, model: selectedModel, modelRuntime: runtime, settingsManager,
@@ -464,6 +467,41 @@ describe("真实 AgentSession 缓存与恢复回归", () => {
 			expect(f.titleRequests).toHaveLength(0);
 			expect(f.notifications.join("\n")).toContain("前置压缩失败");
 			expect(f.prefixErrors).toEqual([]); expect(f.errors).toEqual([]);
+		} finally { session.dispose(); }
+	}, 15000);
+	it("派发子会话后主会话不请求模型，最后一个结果只触发一次回归且历史只追加", async () => {
+		const active: { name: string }[] = [];
+		const coordinator: PlanSubAgentCoordinator = {
+			dispatch: async (options) => {
+				active.push(...options.assignments.map((item) => ({ name: item.name })));
+				return options.assignments.map((item) => ({ name: item.name, status: "running" }));
+			},
+			activeRuns: () => active,
+			stopForSession: async () => { active.length = 0; },
+		};
+		const f = await fixture(false, false, { coordinator });
+		const session = await f.open();
+		try {
+			await session.prompt("/plan 分工实施"); await session.waitForIdle();
+			const before = f.requests.length;
+			await session.prompt("提交分工");
+			await eventually(() => f.sessionManager.getEntries().some((entry) => entry.type === "custom_message" && entry.customType === "taropi-plan-phase" && JSON.stringify(entry.content).includes("当前阶段：implementing")) && session.isIdle);
+			expect(f.requests).toHaveLength(before + 1);
+			expect(fs.existsSync(path.join(f.cwd, "implementation.txt"))).toBe(false);
+			const launched = structuredClone(session.messages);
+			await session.sendCustomMessage({ customType: "taropi-subagent-result", content: "后端完成\n\n仍在运行：「前端」。等待全部结束后再回归验证。", display: true, details: { name: "后端", status: "completed" } }, { triggerTurn: false });
+			await session.waitForIdle();
+			expect(f.requests).toHaveLength(before + 1);
+			expect(session.messages.slice(0, launched.length)).toEqual(launched);
+			active.length = 0;
+			const beforeLast = structuredClone(session.messages);
+			await session.sendCustomMessage({ customType: "taropi-subagent-result", content: "前端完成\n\n全部子会话已结束，若仍在实施阶段，现在开始回归验证。", display: true, details: { name: "前端", status: "completed" } }, { deliverAs: "followUp", triggerTurn: true });
+			await session.waitForIdle();
+			expect(f.requests).toHaveLength(before + 2);
+			expect(session.messages.slice(0, beforeLast.length)).toEqual(beforeLast);
+			expect(JSON.stringify(f.requests.at(-1)?.messages)).toContain("全部子会话已结束");
+			expect(f.prefixErrors).toEqual([]);
+			expect(f.errors).toEqual([]);
 		} finally { session.dispose(); }
 	}, 15000);
 });

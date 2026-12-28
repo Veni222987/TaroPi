@@ -35,6 +35,7 @@ export interface PlanSubAgentCoordinator {
 	stopForSession(parentSessionId: string): Promise<void>;
 }
 const LAUNCH_STATUS = "🧭 plan 已进入实施阶段";
+const WAIT_TOOLS = new Set(["edit", "write"]);
 
 // PlanWorkflow 管理会话检查点及一次性阶段启动，不接管每轮模型上下文。
 export class PlanWorkflow {
@@ -79,7 +80,7 @@ export class PlanWorkflow {
 			ctx.ui.notify(`已恢复 plan：${this.state.phase === "planning" ? "计划中" : "实施中"}，输入任意内容继续`, "info");
 			const activeAgents = this.subAgents?.activeRuns(ctx.sessionManager.getSessionId()) ?? [];
 			if (this.state.phase === "implementing" && this.state.agents?.length && this.state.agentsDispatched && activeAgents.length === 0) {
-				ctx.ui.notify("子会话已在上次运行中派发，不会自动重跑；需要时查看已有子会话会话或重新提交计划", "info");
+				ctx.ui.notify("子会话已在上次运行中派发，不会自动重跑；输入任意内容后由主会话核对已有改动、补完并回归验证", "info");
 			}
 		}
 	}
@@ -176,7 +177,7 @@ export class PlanWorkflow {
 
 	// dispatch 执行模型请求的合法流转，确认必须来自 UI，终态保留历史 Markdown。
 	async dispatch(request: PlanRequest, ctx: ExtensionContext, signal?: AbortSignal): Promise<PlanResult> {
-		if (request.action === "status") return { text: this.activePhaseMessage(ctx) };
+		if (request.action === "status") return { text: this.statusMessage(ctx) };
 		if (this.state.phase === "idle") throw new Error("只有用户执行 /plan 才能进入计划流程");
 		if (signal?.aborted) return { text: "计划操作已取消，检查点保持不变；等待用户输入。", terminate: true };
 		if (request.action === "submit") return this.submit(request.text ?? "", ctx, signal, request.agents);
@@ -198,12 +199,17 @@ export class PlanWorkflow {
 		return { text: [phaseMessage(this.state, this.config), request.text].filter(Boolean).join("\n\n") };
 	}
 
-	// blockReason 应用独立阶段工具策略；实施提示送达前继续使用计划阶段策略。
-	blockReason(toolName: string): string | undefined {
+	// blockReason 应用独立阶段工具策略；实施提示送达前继续使用计划阶段策略。等待子会话时额外禁止 edit/write。
+	blockReason(toolName: string, sessionId?: string): string | undefined {
 		const phase = this.state.pendingLaunch ? "planning" : this.state.phase;
-		if (!this.config[phase].blockedTools.includes(toolName)) return undefined;
-		return phase === "planning" ? `计划阶段禁止 ${toolName}；其他工具和 shell 仅可读，禁止实际修改数据。`
-			: `${phase} 阶段配置禁止 ${toolName}`;
+		if (this.config[phase].blockedTools.includes(toolName)) {
+			return phase === "planning" ? `计划阶段禁止 ${toolName}；其他工具和 shell 仅可读，禁止实际修改数据。`
+				: `${phase} 阶段配置禁止 ${toolName}`;
+		}
+		if (phase !== "implementing" || !sessionId || !WAIT_TOOLS.has(toolName)) return undefined;
+		const active = this.subAgents?.activeRuns(sessionId) ?? [];
+		if (active.length === 0) return undefined;
+		return `子会话仍在运行：${active.map((run) => `「${run.name}」`).join("、")}；等待全部完成后再修改文件。`;
 	}
 
 	// settled 在确认后的正常收尾处触发压缩，回调启动实施；不返回边界续跑指令。
@@ -257,8 +263,8 @@ export class PlanWorkflow {
 		if (generation !== this.generation) return { action: "handled" };
 		this.state.pendingLaunch = false;
 		this.save(ctx);
-		// 只追加规则，不另开一轮；当前这条用户输入保持原文并接着发送。
-		this.sendPhase(this.activePhaseMessage(ctx), { status: LAUNCH_STATUS }, { triggerTurn: false });
+		// 只追加规则，不另开一轮；当前这条用户输入保持原文并接着发送。等待期限制由 blockReason 生效。
+		this.sendPhase(this.activePhaseMessage(ctx), { status: this.launchStatus(ctx) }, { triggerTurn: false });
 		this.dispatchReport = "";
 		return undefined;
 	}
@@ -311,7 +317,11 @@ export class PlanWorkflow {
 		if (generation !== this.generation || !this.state.pendingLaunch || this.launchCancelled) return;
 		this.state.pendingLaunch = false;
 		this.save(ctx);
-		this.sendPhase(this.activePhaseMessage(ctx), { status: LAUNCH_STATUS }, { deliverAs: "followUp", triggerTurn: true });
+		const waiting = this.waitingAgents(ctx);
+		// 有子会话在跑时只追加规则，等最后一个结果再唤醒主会话；没有可等待的子会话则立即实施。
+		this.sendPhase(this.activePhaseMessage(ctx), { status: this.launchStatus(ctx) }, waiting.length > 0
+			? { triggerTurn: false }
+			: { deliverAs: "followUp", triggerTurn: true });
 		this.dispatchReport = "";
 	}
 
@@ -346,6 +356,24 @@ export class PlanWorkflow {
 			this.dispatchReport = `子会话派发失败：${error instanceof Error ? error.message : String(error)}`;
 			ctx.ui.notify(this.dispatchReport, "warning");
 		}
+	}
+
+	private waitingAgents(ctx: ExtensionContext): readonly { name: string }[] {
+		return this.subAgents?.activeRuns(ctx.sessionManager.getSessionId()) ?? [];
+	}
+
+	private launchStatus(ctx: ExtensionContext): string {
+		const waiting = this.waitingAgents(ctx);
+		return waiting.length > 0 ? `${LAUNCH_STATUS}，等待 ${waiting.length} 个子会话完成后回归验证` : LAUNCH_STATUS;
+	}
+
+	// statusMessage 在实施阶段附上子会话进度，便于压缩或恢复后判断能否验证。
+	private statusMessage(ctx: ExtensionContext): string {
+		const base = this.activePhaseMessage(ctx);
+		if (this.state.phase !== "implementing" || !this.state.agents?.length) return base;
+		const active = this.waitingAgents(ctx);
+		if (active.length > 0) return `${base}\n\n仍在运行的子会话：${active.map((run) => `「${run.name}」`).join("、")}。等待全部结束后再回归验证。`;
+		return `${base}\n\n当前没有运行中的子会话，可以回归验证或接手未完成部分。`;
 	}
 
 	private activePhaseMessage(ctx: ExtensionContext): string {

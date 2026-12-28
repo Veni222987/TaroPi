@@ -21,9 +21,9 @@ export function registerPlanTool(pi: ExtensionAPI, workflow: PlanWorkflow): void
 	pi.registerTool({
 		name: "plan",
 		label: "Plan",
-		description: "管理由用户 /plan 启动的三态工作流：status 查询状态和规则；submit 提交完整计划并由真实用户选择实施、回主输入框补充或暂不决定，后两者停止本轮并保持计划中等待用户；存在明显分工时可同时提交 agents 子会话分工数组，用户确认并压缩上下文后、实施规则下发前一次性派发并命名子会话；complete 明确完成；exit 仅在用户明确要求时退出。不能自行进入计划模式。",
+		description: "管理由用户 /plan 启动的三态工作流：status 查询状态和规则；submit 提交完整计划并由真实用户选择实施、回主输入框补充或暂不决定，后两者停止本轮并保持计划中等待用户；存在明显分工时可同时提交 agents 子会话分工数组，用户确认并压缩上下文后、实施规则下发前一次性派发并命名子会话，全部实现交给子会话，主会话等待全部结束后做回归验证和修复；complete 明确完成；exit 仅在用户明确要求时退出。不能自行进入计划模式。",
 		promptSnippet: "查询或流转用户 /plan 启动的工作流",
-		promptGuidelines: ["只有用户 /plan 可以进入计划模式。计划中提交完整计划用 plan submit，并将 submit 单独放在工具批次中；选择补充或取消后等待用户从主输入框继续，不自动重试。只有出现多个长耗时且可并行任务、多个工作目录/worktree 或用户明确要求时才填写 agents，最多 4 个；cwd 可省略以共用主会话目录，此时须在 task 中明确划分文件或模块边界，确实会改同一批文件时才用独立 cwd/worktree；主会话必须保留自己的任务，默认不派发子会话。只有用户明确要求退出时调用 plan exit；实施完毕用 plan complete 附验证摘要。压缩或恢复后不确定阶段时调用 plan status。"],
+		promptGuidelines: ["只有用户 /plan 可以进入计划模式。计划中提交完整计划用 plan submit，并将 submit 单独放在工具批次中；选择补充或取消后等待用户从主输入框继续，不自动重试。只有出现多个长耗时且可并行任务、多个工作目录/worktree 或用户明确要求时才填写 agents，最多 4 个；cwd 可省略以共用主会话目录，此时须在 task 中明确划分文件或模块边界，确实会改同一批文件时才用独立 cwd/worktree；填写 agents 时，全部实现步骤都要分给子会话且范围不重叠，主会话只负责最终回归验证和修复；有先后依赖、不能并行的工作放进同一个子会话，或不拆分。默认不派发子会话。只有用户明确要求退出时调用 plan exit；实施完毕用 plan complete 附验证摘要。压缩或恢复后不确定阶段时调用 plan status。"],
 		exposure: "model-only",
 		executionMode: "sequential",
 		parameters: PLAN_PARAMETERS,

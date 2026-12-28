@@ -26,8 +26,8 @@ export default function registerPlan(pi: ExtensionAPI, subAgents?: PlanSubAgentC
 		getArgumentCompletions: (prefix) => completePlanSkillArguments(pi, prefix),
 		handler: (args, ctx) => workflow.enter(args, ctx),
 	});
-	pi.on("tool_call", (event) => {
-		const reason = workflow.blockReason(event.toolName);
+	pi.on("tool_call", (event, ctx) => {
+		const reason = workflow.blockReason(event.toolName, ctx.sessionManager.getSessionId());
 		if (reason) return { block: true, reason };
 	});
 	pi.on("input", (event, ctx) => workflow.input(event, ctx));

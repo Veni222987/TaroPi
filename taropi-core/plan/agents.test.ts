@@ -30,7 +30,7 @@ function setup() {
 	fs.writeFileSync(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: "session-a", timestamp: new Date().toISOString(), cwd })}\n`);
 	const order: string[] = [];
 	const api = {
-		sendUserMessage: vi.fn(), sendMessage: vi.fn((message: { content?: string }) => { order.push(`send:${String(message.content).includes("当前阶段：implementing") ? "implementing" : "other"}`); }),
+		sendUserMessage: vi.fn(), sendMessage: vi.fn((message: { content?: string }, _options?: { triggerTurn?: boolean; deliverAs?: string }) => { order.push(`send:${String(message.content).includes("当前阶段：implementing") ? "implementing" : "other"}`); }),
 		setModel: vi.fn(), setActiveTools: vi.fn(), appendEntry: vi.fn(), registerTool: vi.fn(), registerCommand: vi.fn(),
 		registerMessageRenderer: vi.fn(), on: vi.fn(), events: createEventBus(),
 		getSettings: vi.fn(() => undefined), getCommands: vi.fn(() => []),
@@ -49,6 +49,9 @@ function setup() {
 		dispatch: vi.fn(async (options: Parameters<PlanSubAgentCoordinator["dispatch"]>[0]) => {
 			order.push("dispatch");
 			expect(options.assignments).toHaveLength(1);
+			for (const item of options.assignments) {
+				if (!active.some((run) => run.name === item.name)) active.push({ name: item.name });
+			}
 			return options.assignments.map((item) => ({ name: item.name, status: "running" }));
 		}),
 		activeRuns: vi.fn(() => active),
@@ -88,7 +91,7 @@ describe("plan 携带子会话分工", () => {
 	});
 
 	it("确认后先压缩，再切实施模型，派发子会话，最后下发实施规则且不重复派发", async () => {
-		const { workflow, ctx, api, compact, coordinator, order, cwd } = setup();
+		const { workflow, ctx, api, compact, coordinator, order, cwd, active } = setup();
 		await workflow.enter("多端任务", ctx);
 		await workflow.dispatch({ action: "submit", text: PLAN, agents: [agent] }, ctx);
 		workflow.settled(ctx, false);
@@ -101,6 +104,17 @@ describe("plan 携带子会话分工", () => {
 		const implementing = api.sendMessage.mock.calls.find(([message]) => String(message.content).includes("当前阶段：implementing"))?.[0];
 		expect(implementing?.content).toContain("子会话分工（已派发");
 		expect(implementing?.content).toContain("「后端」/repo/backend");
+		const launch = api.sendMessage.mock.calls.find(([message]) => String(message.content).includes("当前阶段：implementing"));
+		expect(launch?.[1]).toEqual({ triggerTurn: false });
+		expect(launch?.[0]).toMatchObject({ details: { status: "🧭 plan 已进入实施阶段，等待 1 个子会话完成后回归验证" } });
+		expect(workflow.blockReason("edit", "session-a")).toContain("「后端」");
+		expect(workflow.blockReason("write", "session-a")).toContain("等待全部完成");
+		expect(workflow.blockReason("read", "session-a")).toBeUndefined();
+		expect(workflow.blockReason("bash", "session-a")).toBeUndefined();
+		expect((await workflow.dispatch({ action: "status" }, ctx)).text).toContain("仍在运行的子会话：「后端」");
+		active.length = 0;
+		expect(workflow.blockReason("write", "session-a")).toBeUndefined();
+		expect((await workflow.dispatch({ action: "status" }, ctx)).text).toContain("可以回归验证或接手未完成部分");
 		expect(findActivePlan(cwd, "session-a")?.file.metadata).toMatchObject({ agentsDispatched: true });
 
 		workflow.restore(ctx);
@@ -122,6 +136,35 @@ describe("plan 携带子会话分工", () => {
 		await workflow.input(userInput("再继续"), ctx);
 		expect(coordinator.dispatch).toHaveBeenCalledTimes(1);
 		expect(api.sendMessage.mock.calls.at(-1)?.[0].content).toContain("1. 实现接口");
+		expect(api.sendMessage.mock.calls.at(-1)?.[1]).toMatchObject({ triggerTurn: false });
+		expect(workflow.blockReason("write", "session-a")).toContain("「后端」");
+	});
+
+	it("全部派发失败时立即触发主会话接手实施", async () => {
+		const { workflow, ctx, api, coordinator, compact } = setup();
+		vi.mocked(coordinator.dispatch).mockImplementationOnce(async () => [{ name: "后端", status: "failed", error: "目录不存在" }]);
+		await workflow.enter("多端任务", ctx);
+		await workflow.dispatch({ action: "submit", text: PLAN, agents: [agent] }, ctx);
+		workflow.settled(ctx, false);
+		compact.mock.calls[0]?.[0]?.onComplete?.({ summary: "摘要", firstKeptEntryId: "entry", tokensBefore: 1 });
+		await drain();
+		const launch = api.sendMessage.mock.calls.find(([message]) => String(message.content).includes("当前阶段：implementing"));
+		expect(launch?.[1]).toMatchObject({ deliverAs: "followUp", triggerTurn: true });
+		expect(launch?.[0]).toMatchObject({ details: { status: "🧭 plan 已进入实施阶段" } });
+		expect(String(launch?.[0].content)).toContain("派发失败");
+		expect(workflow.blockReason("write", "session-a")).toBeUndefined();
+	});
+
+	it("恢复已派发计划时提示由主会话核对并回归", async () => {
+		const { workflow, ctx, notify, coordinator, compact } = setup();
+		await workflow.enter("多端任务", ctx);
+		await workflow.dispatch({ action: "submit", text: PLAN, agents: [agent] }, ctx);
+		workflow.settled(ctx, false);
+		compact.mock.calls[0]?.[0]?.onComplete?.({ summary: "摘要", firstKeptEntryId: "entry", tokensBefore: 1 });
+		await drain();
+		vi.mocked(coordinator.activeRuns).mockReturnValue([]);
+		workflow.restore(ctx);
+		expect(notify).toHaveBeenCalledWith(expect.stringContaining("输入任意内容后由主会话核对已有改动、补完并回归验证"), "info");
 	});
 
 	it("仍有子会话运行时拒绝 complete，exit 先停止全部子会话", async () => {
